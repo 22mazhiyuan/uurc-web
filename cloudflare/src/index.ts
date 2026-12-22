@@ -33,7 +33,14 @@ export default {
       return handleUuProxy(request);
     }
     if (url.pathname.startsWith("/api/remote/")) {
-      return handleRemoteApi(request, env);
+      try {
+        return await handleRemoteApi(request, env);
+      } catch (error) {
+        // 不兜住的话，页面只会收到空白的 1101，看不出是平台额度用完、部署重启还是别的原因。
+        const message = error instanceof Error ? error.message : String(error);
+        console.log(`[uurc] remote api failed: ${message}`);
+        return json({ error: `信令服务异常：${message}` }, { status: 500 });
+      }
     }
     return env.ASSETS.fetch(request);
   },
