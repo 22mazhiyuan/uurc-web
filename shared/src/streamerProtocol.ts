@@ -92,7 +92,7 @@ export const STREAMER_SIGNAL_HEADER_KEYS = [
   "streamer_flag",
 ] as const;
 
-export const STREAMER_CLIENT_VERSION = "V3.1.14" as const;
+export const STREAMER_CLIENT_VERSION = "V4.15.1" as const;
 
 export const STREAMER_DEFAULT_SIGNAL_HEADER_VALUES = {
   "X-NRD-CONTROLLING": "0",
@@ -193,7 +193,7 @@ export const STREAMER_CLIENT_TYPES = {
   Client_MAC: 4,
 } as const;
 
-export const STREAMER_APP_CLIENT_VERSION = "4.23.0" as const;
+export const STREAMER_APP_CLIENT_VERSION = "4.52.0" as const;
 
 export interface StreamerFeatureFlagField {
   tag: number;
