@@ -18,6 +18,21 @@ describe("Android source keycode mapping for streamer input", () => {
     expect(toAndroidKeyCodeFromDomEvent({ code: "Space", key: " " })).toBe(62);
   });
 
+  it("maps CapsLock and the numeric keypad operators", () => {
+    const codes = [
+      "CapsLock",
+      "NumpadDivide",
+      "NumpadMultiply",
+      "NumpadSubtract",
+      "NumpadAdd",
+      "NumpadDecimal",
+      "NumpadEnter",
+    ];
+    expect(codes.map((code) => toAndroidKeyCodeFromDomEvent({ code, key: "" }))).toEqual([
+      115, 154, 155, 156, 157, 158, 160,
+    ]);
+  });
+
   it("keeps unknown keys as DOM key strings so unsupported keys are still observable", () => {
     expect(toAndroidKeyCodeFromDomEvent({ code: "Unidentified", key: "AudioVolumeUp" })).toBe("AudioVolumeUp");
   });

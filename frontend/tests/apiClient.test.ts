@@ -8,8 +8,11 @@ import {
   getRemoteSignalEvents,
   joinRemoteAssistanceByCode,
   joinRemoteAssistanceByConfirmation,
+  releaseRemoteSignalOnExit,
   sendRemoteSignalControl,
   sendRemoteSignalSoac,
+  startRemoteSignalGateway,
+  stopRemoteSignalGateway,
   updateRoomAppFlag,
 } from "../src/api/client.js";
 
@@ -28,6 +31,7 @@ describe("frontend API client remote signal helpers", () => {
 
   afterEach(() => {
     window.localStorage.clear();
+    window.sessionStorage.clear();
     vi.unstubAllGlobals();
   });
 
@@ -153,6 +157,51 @@ describe("frontend API client remote signal helpers", () => {
         },
       ],
     ]);
+  });
+
+  it("tags every signal request with this page's own session and releases it on exit", async () => {
+    const calls: Array<{ path: string; method: string; keepalive?: boolean; session: string | null }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        calls.push({
+          path: String(input),
+          method: init?.method ?? "GET",
+          keepalive: init?.keepalive,
+          session: new Headers(init?.headers).get("X-UURC-Session"),
+        });
+        return jsonResponse({});
+      }),
+    );
+    window.sessionStorage.setItem(
+      "uurc.latestRoomSession",
+      JSON.stringify({ roomConfig: { token: "room-token", signalServers: ["wss://signal.example"] }, joinContext: {} }),
+    );
+
+    releaseRemoteSignalOnExit();
+    expect(calls).toEqual([]);
+
+    await getRuntimeProfile();
+    await startRemoteSignalGateway();
+    await getRemoteSignalEvents();
+    releaseRemoteSignalOnExit();
+    releaseRemoteSignalOnExit();
+
+    const session = calls[1]?.session;
+    expect(session).toMatch(/^[0-9a-f]{32}$/);
+    expect(calls).toEqual([
+      { path: "/api/runtime", method: "GET", keepalive: undefined, session: null },
+      { path: "/api/remote/signal/start", method: "POST", keepalive: undefined, session },
+      { path: "/api/remote/signal/events", method: "GET", keepalive: undefined, session },
+      { path: "/api/remote/signal", method: "DELETE", keepalive: true, session },
+    ]);
+
+    // 已经主动断开过，关页面时就不用再发。
+    await startRemoteSignalGateway();
+    await stopRemoteSignalGateway();
+    calls.length = 0;
+    releaseRemoteSignalOnExit();
+    expect(calls).toEqual([]);
   });
 
   it("calls UU remote assistance routes through the signed proxy", async () => {

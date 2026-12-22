@@ -1198,6 +1198,11 @@ describe("streamer protocol constants", () => {
     );
   });
 
+  it("maps CapsLock and the numeric keypad operators for Windows targets", () => {
+    const key = (value: number) => JSON.parse(buildStreamerWindowsKeyboardInputMessage({ action: "keyboardPress", value })).key;
+    expect([115, 154, 155, 156, 157, 158, 160].map(key)).toEqual([20, 111, 106, 109, 107, 110, 13]);
+  });
+
   it("builds verified Android-to-Mac InputManager output messages", () => {
     expect(
       buildStreamerMacMouseMoveAbsoluteInputMessage({
@@ -1207,8 +1212,9 @@ describe("streamer protocol constants", () => {
         surfaceHeight: 1080,
       }),
     ).toBe('{"action":"mouse_move_absolute","abs_x":0.2,"abs_y":0.9601851851851851}');
+    // 浏览器 deltaY < 0 是向上滚，对应桌面被控端的正值。
     expect(buildStreamerMacMouseScrollInputMessage({ deltaX: 0, deltaY: -120 })).toBe(
-      '{"action":"mouse_scroll","delta_x":0,"delta_y":-120}',
+      '{"action":"mouse_scroll","delta_x":0,"delta_y":120}',
     );
     expect(buildStreamerMacKeyboardInputMessage({ action: "keyboardPress", value: 59 })).toBe(
       '{"action":"kbd_press","key":56}',

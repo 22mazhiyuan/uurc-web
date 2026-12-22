@@ -51,6 +51,7 @@ import {
   joinRemoteAssistanceByConfirmation,
   joinRoomByDevice,
   loginByMobile,
+  releaseRemoteSignalOnExit,
   sendMobileCode,
   sendRemoteSignalControl,
   sendRemoteSignalSoac,
@@ -60,8 +61,9 @@ import {
 import type { RemoteControlPageProps } from "../app/remoteControlPageProps.js";
 import { readLocalClipboardText } from "../browser/clipboard.js";
 import { formatParticipantMeta } from "../devices/deviceLabels.js";
-import { pickControllableDesktop } from "../devices/deviceSummary.js";
+import { findDevice, pickControllableDesktop, resolveInputPlatform } from "../devices/deviceSummary.js";
 import { BrowserRemoteSession, type BrowserRemoteSessionState, type BrowserRemoteVideoElementSample } from "../remote/browserRemoteSession.js";
+import { waitForPreviousController } from "../remote/takeover.js";
 import { remoteShortcutGroupTitleForPlatform, sendRemoteShortcut, type RemoteShortcut } from "../remote/remoteShortcuts.js";
 import {
   buildRemoteDiagnosticsReport,
@@ -72,6 +74,7 @@ import {
   formatAutoSwitchThresholds,
   formatConnectionPath,
   formatDataChannelState,
+  formatInputChannel,
   getRemoteConnectionQuality,
   formatInboundVideoStats,
   formatRemoteAssistanceMode,
@@ -86,6 +89,7 @@ import {
   getNextAction,
   getRoomJoinFailureMessage,
   getRoomJoinFailureTakeoverHint,
+  isRoomOccupiedRefusal,
   resolvePrimaryRemoteVideoId,
   summarizeRoomJoinUpstream,
   summarizeSwitchNetworkNotify,
@@ -102,6 +106,8 @@ const REMOTE_ASSISTANCE_DEFAULT_TARGET_PLATFORM = 1;
 // 再多也只是重复同样的失败，还会不停向 UU 申请连接，所以到此为止并把原因告诉用户。
 const MAX_TRANSPORT_RETRIES = 2;
 
+const SIGNAL_POLL_FAILURE_LIMIT = 3;
+
 // 需要“按住保持”的修饰键(用于组合键);其余键采用瞬时一击。event.key 取值见 KeyboardEvent.key 规范。
 const HOLD_MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph"]);
 
@@ -110,6 +116,18 @@ function readAutoConnectPref(): boolean {
     return globalThis.localStorage?.getItem("uurc.autoConnect") !== "false";
   } catch {
     return true;
+  }
+}
+
+// 记住用户选过的画面兼容性：进入设备会自动连接，每次都从标准模式开始的话，
+// 只能用兼容模式的人每次都得先断开、改设置、再重连。
+const SDP_TRANSPORT_MODE_KEY = "uurc.sdpTransportMode";
+
+function readSdpTransportModePref(): SdpTransportMode {
+  try {
+    return globalThis.localStorage?.getItem(SDP_TRANSPORT_MODE_KEY) === "plain" ? "plain" : "gzip";
+  } catch {
+    return "gzip";
   }
 }
 
@@ -176,10 +194,9 @@ export function useRemoteControlController() {
   const [clipboardStatus, setClipboardStatus] = useState("尚未读取本机剪贴板");
   const [autoReconnectEnabled, setAutoReconnectEnabled] = useState(true);
   const [autoReconnectAttemptCount, setAutoReconnectAttemptCount] = useState(0);
-  const [decodeStalledStreak, setDecodeStalledStreak] = useState(0);
   const [autoReconnectStatus, setAutoReconnectStatus] = useState("");
   const [inputControlEnabled, setInputControlEnabled] = useState(false);
-  const [sdpTransportMode, setSdpTransportMode] = useState<SdpTransportMode>("gzip");
+  const [sdpTransportMode, setSdpTransportMode] = useState<SdpTransportMode>(readSdpTransportModePref);
   const [connectionRouteMode, setConnectionRouteMode] = useState<ConnectionRouteMode>("auto");
   const [autoConnect, setAutoConnect] = useState<boolean>(readAutoConnectPref);
   const [remoteStageViewMode, setRemoteStageViewMode] = useState<RemoteStageViewMode>("fit");
@@ -220,20 +237,17 @@ export function useRemoteControlController() {
   const signalReadiness = remoteSignalDiagnostics ?? localSignalReadiness;
   const selectedParticipants = selectedDevice?.participantsInfo ?? [];
   const selectedDeviceOccupied = selectedParticipants.length > 0;
-  // 用 participant.clientId 与当前网页控制端的 clientId 比对，区分“占用者是不是自己上一个会话”。
+  // 区分“占用者是不是自己上一个会话”。网页在 UU 里登记为一台 Android 设备，没正常断开时，
+  // 列表里会显示“UU Web Controller（Android · 主控）”——那就是自己。占用记录里的 clientId 不一定
+  // 等于本地生成的那个，所以同时比对 deviceId，否则会把自己当成别人、要求手动接管。
   // 仅当占用者全部是自己时才自动接管；任一占用者是他人则保留显式接管步骤（避免误踢真实控制端）。
-  const currentClientId = authStatus?.clientId ?? "";
-  const occupiedBySelfClient =
-    selectedParticipants.length > 0 &&
-    currentClientId.length > 0 &&
-    selectedParticipants.every((participant) => participant.clientId === currentClientId);
-  const occupiedByOthers = selectedParticipants.some(
-    (participant) => !participant.clientId || participant.clientId !== currentClientId,
-  );
+  const isSelfParticipant = (participant: (typeof selectedParticipants)[number]) =>
+    (Boolean(participant.clientId) && participant.clientId === authStatus?.clientId) ||
+    (Boolean(participant.deviceId) && participant.deviceId === authStatus?.deviceId);
+  const occupiedBySelfClient = selectedParticipants.length > 0 && selectedParticipants.every(isSelfParticipant);
+  const occupiedByOthers = selectedParticipants.some((participant) => !isSelfParticipant(participant));
   const occupyingParticipant =
-    selectedParticipants.find((participant) => !participant.clientId || participant.clientId !== currentClientId) ??
-    selectedParticipants[0] ??
-    null;
+    selectedParticipants.find((participant) => !isSelfParticipant(participant)) ?? selectedParticipants[0] ?? null;
   const occupyingParticipantLabel = occupyingParticipant
     ? occupyingParticipant.alias
       ? `${occupyingParticipant.alias}（${formatParticipantMeta(occupyingParticipant)}）`
@@ -278,17 +292,26 @@ export function useRemoteControlController() {
   }, [remoteBootstrap?.signalServers.length, signalServerIndex]);
 
   useEffect(() => {
-    if (signalGatewayStatus?.status !== "connected" || browserRemoteState.stage === "idle") return;
+    // 信令断开不影响已经打通的画面和输入，连上之后要继续轮询，才能发现断流。
+    const signalOpen = signalGatewayStatus?.status === "connected";
+    if (browserRemoteState.stage === "idle" || (!signalOpen && browserRemoteState.stage !== "connected")) return;
 
     let stopped = false;
     let syncing = false;
+    let failures = 0;
     const sync = async () => {
       if (stopped || syncing || !browserRemoteSession.current) return;
       syncing = true;
       try {
         await applyLatestSignalEvents();
+        if (failures >= SIGNAL_POLL_FAILURE_LIMIT && !stopped) setError("");
+        failures = 0;
       } catch (caught) {
-        if (!stopped) setError(caught instanceof Error ? caught.message : String(caught));
+        // 画面和输入走的是另一条链路，偶尔一次轮询失败不影响远控，连续失败才提示，恢复后自动消失。
+        failures += 1;
+        if (failures === SIGNAL_POLL_FAILURE_LIMIT && !stopped) {
+          setError(toFriendlyError(caught instanceof Error ? caught.message : String(caught)));
+        }
       } finally {
         syncing = false;
       }
@@ -535,25 +558,35 @@ export function useRemoteControlController() {
     });
   }
 
-  async function joinRoomForDevice(deviceId: string, joinWithForce = forceJoin): Promise<RoomJoinContext | null> {
+  async function joinRoomForDevice(deviceId: string, forceRequested = forceJoin): Promise<RoomJoinContext | null> {
     if (!deviceId) return null;
     let nextContext: RoomJoinContext | null = null;
     await run("join", async () => {
       if (deviceId === authStatus?.deviceId) {
         throw new Error(SELF_DEVICE_BLOCKED_REASON);
       }
-      const device = allDevices.find((item) => item.deviceId === deviceId) ?? null;
+      // 占用情况随时在变，页面上的列表可能早就过期。照着旧列表普通加入，会和正在控制的一方同时连上，
+      // 结果画面和控制权各归一边。所以每次加入前都取最新的；取不到再退回现有列表。
+      const latestDevices = await getDeviceGroups().catch(() => devices);
+      setDevices(latestDevices);
+      const participants = findDevice(latestDevices, deviceId)?.participantsInfo ?? [];
+      const joinWithForce = forceRequested || (participants.length > 0 && participants.every(isSelfParticipant));
       const context = {
         kind: "owned_device" as const,
         deviceId,
         forceJoin: joinWithForce,
-        occupiedAtJoin: (device?.participantsInfo?.length ?? 0) > 0,
+        occupiedAtJoin: participants.length > 0,
       };
       const joined = await joinRoomByDevice(deviceId, joinWithForce);
       setAutoReconnectAttemptCount(0);
+      if (joined.roomConfigSummary && context.occupiedAtJoin && joinWithForce) {
+        showToast("正在等待原控制端退出…");
+        await waitForPreviousController();
+      }
       setRoomResponse(joined);
       setRoomJoinContext(context);
-      setForceJoin(joinWithForce);
+      // 被占用而遭拒时，下一次点击就是接管；否则按钮一直是「开始连接」，会反复被拒。
+      setForceJoin(joinWithForce || isRoomOccupiedRefusal(joined));
       setSignalGatewayContext(null);
       setSignalGatewayStatus(null);
       setSignalEvents([]);
@@ -614,7 +647,14 @@ export function useRemoteControlController() {
       setSignalGatewayContext(null);
       setRemoteSignalDiagnostics(null);
       showToast("已断开远控连接");
-      if (nextStatus.roomClear && (nextStatus.roomClear.body.code === undefined || nextStatus.roomClear.body.code === 0)) {
+      if (clearContext?.kind === "owned_device") {
+        // 房间已经释放，凭证作废。留着它的话，下次连接会跳过占用检查，直接挤进别人正在用的设备。
+        setRoomResponse(null);
+        setRoomJoinContext(null);
+        setRemoteBootstrap(null);
+        // 接管只对当次有效，否则断开后随手再点一次连接，就会把后来的人踢下线。
+        setForceJoin(false);
+      } else if (nextStatus.roomClear && (nextStatus.roomClear.body.code === undefined || nextStatus.roomClear.body.code === 0)) {
         setRoomJoinContext((current) => current ? { ...current, occupiedAtJoin: false } : current);
       }
       if (clearContext?.kind !== "remote_assistance") {
@@ -625,6 +665,30 @@ export function useRemoteControlController() {
         }
       }
     });
+  }
+
+  async function isControlledByOthers(): Promise<boolean> {
+    const groups = await getDeviceGroups().catch(() => null);
+    const participants = groups ? (findDevice(groups, selectedDeviceId)?.participantsInfo ?? []) : [];
+    return participants.length > 0 && !participants.some(isSelfParticipant);
+  }
+
+  // 被接管后必须马上放手：只要数据通道和心跳还在，被控端就会把键鼠控制权继续算在本页头上，
+  // 新接管的一方便只有画面、没有控制。这里不能去清 UU 房间，那会把新的控制端踢掉。
+  async function releaseEndedSession() {
+    resetBrowserRemoteSession();
+    setAutoReconnectAttemptCount(0);
+    setForceJoin(false);
+    setRoomResponse(null);
+    setRoomJoinContext(null);
+    setRemoteBootstrap(null);
+    setSignalGatewayContext(null);
+    await run("signal-stop", async () => {
+      setSignalGatewayStatus(await stopRemoteSignalGateway());
+      setRemoteSignalDiagnostics(null);
+      setDevices(await getDeviceGroups());
+    });
+    setError("控制权已被其他设备接管，或被控电脑结束了远控，本页已断开。要继续控制，请重新开始连接。");
   }
 
   async function handleReturnToDevices() {
@@ -659,6 +723,8 @@ export function useRemoteControlController() {
     if (!authStatus?.deviceId) throw new Error("登录已失效");
     if (!selectedDeviceId) throw new Error("请选择设备");
     if (!options.skipReadinessCheck && !roomReadyForBrowserRtc) throw new Error(browserRtcBlockedReason);
+    // 同一页面也只能有一条活动连接：旧连接的数据通道不关，控制权就不会转到新连接上。
+    if (browserRemoteSession.current) resetBrowserRemoteSession();
     setInputControlEnabled(false);
     const appControlId = createAppControlId();
     const session = new BrowserRemoteSession({
@@ -708,6 +774,11 @@ export function useRemoteControlController() {
       const turnTcpFallback = transportNeverConnected || escalateRelay ? true : undefined;
       resetBrowserRemoteSession();
       if (!signalGatewayMatchesRoom) {
+        // 信令断过，期间可能已被接管；直接连回去就会两边同时在线，画面和控制权又被拆开。
+        if (roomJoinContext?.kind === "owned_device" && (await isControlledByOthers())) {
+          await releaseEndedSession();
+          return;
+        }
         const status = await startRemoteSignalGateway({
           gzipSdp: sdpTransportMode === "gzip",
           signalServerIndex: signalServerIndex > 0 ? signalServerIndex : undefined,
@@ -733,6 +804,10 @@ export function useRemoteControlController() {
     const [events, diagnostics] = await Promise.all([getRemoteSignalEvents(), getRemoteSignalDiagnostics()]);
     setSignalEvents(events);
     setRemoteSignalDiagnostics(diagnostics);
+    if (!diagnostics.checks.signalGatewayConnected) {
+      // 如实记下信令已断，之后重连才会重新建立信令，而不是对着一条死连接反复失败。
+      setSignalGatewayStatus((current) => (current?.status === "connected" ? { ...current, status: "closed" } : current));
+    }
     if (session) {
       await session.applySignalEvents(events);
       await session.refreshConnectionStats();
@@ -750,6 +825,9 @@ export function useRemoteControlController() {
       await loadDevices();
       return;
     }
+    // 手动连接也算“已经连过”。否则手动接管进来的页面，断开或被接管后会立刻又自动连回去，
+    // 两个控制端就会互相抢，表现为不停地断开重连。
+    autoConnectAttemptedDeviceRef.current = selectedDeviceId;
     if (!roomJoinedForSelectedDevice || roomRequiresTakeover || signalGatewayState === "error") {
       // 自己上一个会话占用时直接接管（force），无需用户再点一次；他人占用仍保留显式两步。
       const joinWithForce = roomRequiresTakeover || occupiedBySelfClient ? true : forceJoin;
@@ -843,7 +921,7 @@ export function useRemoteControlController() {
   function handleSendClipboardText() {
     if (!clipboardText.trim() || !browserRemoteSession.current) return;
     try {
-      browserRemoteSession.current.sendTextData(clipboardText);
+      browserRemoteSession.current.sendTypedText(clipboardText);
       setClipboardStatus(`已发送 ${clipboardText.length} 字符到远端`);
       showToast("已发送剪贴板到远端");
       if (browserRemoteSession.current) setBrowserRemoteState(browserRemoteSession.current.getState());
@@ -956,7 +1034,8 @@ export function useRemoteControlController() {
   }
 
   function resolveTargetPlatform(): number | undefined {
-    return roomJoinContext?.kind === "remote_assistance" ? roomJoinContext.targetPlatform : selectedDevice?.platform;
+    if (roomJoinContext?.kind === "remote_assistance") return roomJoinContext.targetPlatform;
+    return resolveInputPlatform(devices, selectedDeviceId);
   }
 
   // 忠实转发物理按键(由远端的键盘布局/输入法解释，符合 RDP/VNC/Parsec 等桌面远控惯例):
@@ -1006,13 +1085,13 @@ export function useRemoteControlController() {
   }
 
   function handleRemoteStagePaste(event: ClipboardEvent<HTMLDivElement>) {
-    // 直接粘贴：Ctrl/Cmd+V 时把本机剪贴板文本经文本通道发到远端（无需打开剪贴板面板）。
+    // 直接粘贴：Ctrl/Cmd+V 时把本机剪贴板文本发到远端（无需打开剪贴板面板）。
     if (!inputControlActive || !browserRemoteSession.current) return;
     const text = event.clipboardData?.getData("text") ?? "";
     if (!text) return;
     event.preventDefault();
     try {
-      browserRemoteSession.current.sendTextData(text);
+      browserRemoteSession.current.sendTypedText(text);
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     }
@@ -1082,6 +1161,7 @@ export function useRemoteControlController() {
   const inboundVideoStatsLabel = formatInboundVideoStats(browserRemoteState.inboundVideo);
   const videoFlowLabel = formatVideoFlow(browserRemoteState);
   const videoElementLabel = formatVideoElement(browserRemoteState.videoElement);
+  const inputChannelLabel = formatInputChannel(browserRemoteState.input);
   const textChannelState = browserRemoteState.dataChannels[STREAMER_DATA_CHANNEL_LABELS.text] ?? "closed";
   const controlChannelState = browserRemoteState.dataChannels[STREAMER_DATA_CHANNEL_LABELS.control] ?? "closed";
   const controlChannelLabel = formatDataChannelState(controlChannelState);
@@ -1096,20 +1176,16 @@ export function useRemoteControlController() {
   const transportFailed = remoteTransport?.status === "failed";
   const transportNeverConnected = transportFailed && !remoteTransport.everConnected;
   const transportRetriesExhausted = transportNeverConnected && autoReconnectAttemptCount >= MAX_TRANSPORT_RETRIES;
-  const decodeStalledPersisted =
-    browserRemoteState.videoFlow?.status === "decode_stalled" && decodeStalledStreak >= 2;
+  const streamLoss = browserRemoteState.streamLoss;
   const browserConnectionRecoverable =
     browserRemoteState.stage === "connected" &&
-    (controlChannelState === "closed" ||
-      transportFailed ||
-      browserRemoteState.videoFlow?.status === "transport_stalled" ||
-      decodeStalledPersisted);
+    (controlChannelState === "closed" || transportFailed || streamLoss !== undefined);
   const remoteRecoveryLabel = browserConnectionRecoverable
     ? transportNeverConnected
       ? "画面通道没打通"
       : controlChannelState === "closed"
         ? "控制连接已断开"
-        : decodeStalledPersisted
+        : streamLoss === "undecodable"
           ? "画面卡顿（解码异常）"
           : "画面中断（网络）"
     : "";
@@ -1130,13 +1206,6 @@ export function useRemoteControlController() {
   });
 
   useEffect(() => {
-    // 累计连续“解码停滞”采样数：要求持续 ≥2 次才触发自动恢复，避免偶发解码抖动误重连。
-    setDecodeStalledStreak((streak) =>
-      browserRemoteState.videoFlow?.status === "decode_stalled" ? streak + 1 : 0,
-    );
-  }, [browserRemoteState.videoFlow]);
-
-  useEffect(() => {
     if (!browserConnectionRecoverable) {
       // 重连一开始旧会话就被清掉，此刻并不代表恢复了；只有控制通道重新打开才算成功并清零。
       // 否则计数永远回到 0，“多次失败后改走中转”就永远不会发生。
@@ -1144,7 +1213,7 @@ export function useRemoteControlController() {
       if (autoReconnectStatus) setAutoReconnectStatus("");
       return;
     }
-    if (!autoReconnectEnabled || busy !== null || !roomJoinedForSelectedDevice || !signalGatewayMatchesRoom) return;
+    if (!autoReconnectEnabled || busy !== null || !roomJoinedForSelectedDevice) return;
     if (transportRetriesExhausted) {
       setAutoReconnectStatus(`已自动重试 ${autoReconnectAttemptCount} 次，仍未打通`);
       return;
@@ -1167,9 +1236,38 @@ export function useRemoteControlController() {
     busy,
     controlChannelState,
     roomJoinedForSelectedDevice,
-    signalGatewayMatchesRoom,
     transportRetriesExhausted,
   ]);
+
+  const remoteEndedBy = browserRemoteState.endedBy;
+  useEffect(() => {
+    if (remoteEndedBy) void releaseEndedSession();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在收到结束通知时执行一次
+  }, [remoteEndedBy]);
+
+  // 被接管时 UU 也可能只断开信令、不发通知。信令断开后向 UU 核实几次当前控制端是谁，
+  // 确认换成了别人才放手；查不到或仍是自己，就继续用已经打通的画面和输入。
+  const signalLostWhileConnected =
+    signalGatewayState === "closed" && browserRemoteState.stage === "connected" && roomJoinContext?.kind === "owned_device";
+  useEffect(() => {
+    if (!signalLostWhileConnected) return;
+    let cancelled = false;
+    const verify = async () => {
+      if ((await isControlledByOthers()) && !cancelled) void releaseEndedSession();
+    };
+    const timers = [0, 4000, 10000].map((delayMs) => window.setTimeout(() => void verify(), delayMs));
+    return () => {
+      cancelled = true;
+      timers.forEach((timer) => window.clearTimeout(timer));
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 只在信令断开的那一刻核实，不随每次渲染重来
+  }, [signalLostWhileConnected]);
+
+  useEffect(() => {
+    window.addEventListener("pagehide", releaseRemoteSignalOnExit);
+    return () => window.removeEventListener("pagehide", releaseRemoteSignalOnExit);
+  }, []);
+
   const selectedCandidatePair = browserRemoteState.selectedCandidatePair;
   const candidatePairSummary = selectedCandidatePair
     ? `${selectedCandidatePair.localCandidateType ?? "-"} -> ${selectedCandidatePair.remoteCandidateType ?? "-"}`
@@ -1295,6 +1393,14 @@ export function useRemoteControlController() {
       // 忽略持久化失败（隐私模式等）。
     }
   }, [autoConnect]);
+
+  useEffect(() => {
+    try {
+      globalThis.localStorage?.setItem(SDP_TRANSPORT_MODE_KEY, sdpTransportMode);
+    } catch {
+      // 同上：写不进去只影响下次是否记住。
+    }
+  }, [sdpTransportMode]);
 
   const remoteAssistanceActive = roomJoinContext?.kind === "remote_assistance";
   useEffect(() => {
@@ -1475,13 +1581,15 @@ export function useRemoteControlController() {
     hasRemoteVideo,
     iceControlStatusLabel,
     inboundVideoStatsLabel,
+    inputChannelLabel,
     inputControlActive,
     inputControlLabel,
     joinModeLabel,
     networkSwitchSummary,
     nextAction,
     normalJoinTakeoverHint,
-    occupiedBySelfClient,
+    // 连上之后占用者就是当前会话，不用再提示。
+    occupiedBySelfClient: occupiedBySelfClient && browserRemoteState.stage === "idle",
     occupyingParticipantLabel,
     primaryRemoteVideoActive,
     primaryRemoteVideoId,
@@ -1510,8 +1618,10 @@ export function useRemoteControlController() {
     selectedDevice,
     selectedDeviceId,
     selectedTargetLabel,
-    selectedDeviceOccupied,
-    selectedParticipants,
+    selectedDeviceOccupied: occupiedByOthers,
+    selectedParticipants: selectedParticipants.map((participant) =>
+      isSelfParticipant(participant) ? { ...participant, alias: `${participant.alias}（本网页）` } : participant,
+    ),
     selfDeviceBlockedReason,
     serviceRoutePolicyLabel,
     signalEvents,

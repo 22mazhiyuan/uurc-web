@@ -32,7 +32,9 @@ export function RemoteControlWarnings({
       ) : selectedDeviceOccupied && !forceJoin ? (
         <div className="occupancy-callout takeover">
           <TriangleAlert size={17} />
-          <span>该设备正被{occupyingParticipantLabel}占用。点击「接管并开始连接」可强制接管，对方将被断开。</span>
+          <span>
+            该设备正被{occupyingParticipantLabel}占用。点「开始连接」，再点「接管并开始连接」即可接管，对方将被断开。
+          </span>
         </div>
       ) : null}
       {roomJoinFailureMessage ? (

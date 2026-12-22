@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { flattenDeviceGroups, pickControllableDesktop } from "../src/devices/deviceSummary.js";
+import { flattenDeviceGroups, pickControllableDesktop, resolveInputPlatform } from "../src/devices/deviceSummary.js";
 
 describe("device summaries", () => {
   it("flattens UU device group responses into typed sections", () => {
@@ -55,6 +55,25 @@ describe("device summaries", () => {
     });
     expect(result.mobileDevices).toHaveLength(1);
     expect(result.tvDevices).toHaveLength(0);
+  });
+
+  it.each([
+    { platform: 1, expected: 1 },
+    { platform: 3, expected: 1 },
+    { platform: undefined, expected: 1 },
+    { platform: "windows", expected: 1 },
+    { platform: 4, expected: 4 },
+    { platform: "macOS", expected: 4 },
+  ])("sends desktop input to every desktop device (platform: $platform)", ({ platform, expected }) => {
+    const devices = flattenDeviceGroups({ data: { desktop_devices: [{ device_id: "pc-1", platform }] } });
+
+    expect(resolveInputPlatform(devices, "pc-1")).toBe(expected);
+  });
+
+  it("keeps a handheld target's own platform", () => {
+    const devices = flattenDeviceGroups({ data: { mobile_devices: [{ device_id: "phone-1", platform: 2 }] } });
+
+    expect(resolveInputPlatform(devices, "phone-1")).toBe(2);
   });
 
   it("picks the first controllable desktop target", () => {

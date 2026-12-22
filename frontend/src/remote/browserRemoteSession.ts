@@ -259,6 +259,21 @@ export interface BrowserRemoteTransportState {
   failureReason?: BrowserRemoteTransportFailureReason;
 }
 
+/**
+ * 画面确实断了、需要重连的原因；undefined 表示不用重连。
+ *
+ * 网络抖一下、桌面没变化都不算断：重连要重走信令和打洞，跨境链路上要好几秒，
+ * 还会打断正在进行的输入，所以按持续时间判断，而不是看单次采样。
+ */
+export type BrowserRemoteStreamLoss = "link_silent" | "video_not_resumed" | "undecodable";
+
+/** 输入实际用的报文格式和已发送条数，用来核对“发的是不是被控端认识的格式”。 */
+export interface BrowserRemoteInputState {
+  format: "desktop_json" | "mobile_protobuf";
+  targetPlatform?: number;
+  sentCount: number;
+}
+
 export interface BrowserRemoteSessionState {
   appControlId: string;
   clientId?: string;
@@ -266,20 +281,26 @@ export interface BrowserRemoteSessionState {
   controlIceIdMatch?: boolean;
   controlResult?: StreamerSignalControlResult;
   controlResultIceId?: string;
+  /** UU 通知本次远控已结束的事件名：被其他控制端接管，或被控端主动断开。 */
+  endedBy?: string;
   dataChannels: Partial<Record<StreamerDataChannelLabel, RTCDataChannelState>>;
   debugEvents: BrowserRemoteDebugEvent[];
   iceId?: string;
   inboundVideo?: BrowserRemoteInboundVideoStats;
+  input?: BrowserRemoteInputState;
   remoteTrackCount: number;
   remoteDisplayId?: number;
   remoteInputDisplayId?: number;
   selectedCandidatePair?: BrowserRemoteSelectedCandidatePair;
   stage: "idle" | "controlled" | "offered" | "connected";
+  streamLoss?: BrowserRemoteStreamLoss;
   /** 浏览器不提供 connectionState 时为 undefined，此时沿用旧的判断方式。 */
   transport?: BrowserRemoteTransportState;
   videoElement?: BrowserRemoteVideoElementSample;
   videoFlow?: BrowserRemoteVideoFlowDiagnostics;
 }
+
+const SESSION_END_EVENTS = new Set(["leave", "left", "released"]);
 
 type SwitchNetworkNotify = {
   transportType?: StreamerIceNetworkType;
@@ -293,6 +314,12 @@ export class BrowserRemoteSession {
   private static readonly dataReceiveDebugIntervalMs = 30000;
   /** 应用 answer 后等通道打通的上限。正常几秒内完成，经中转一般也不超过 10 秒。 */
   private static readonly transportConnectTimeoutMs = 15000;
+  /** 整条链路连续这么久没有任何数据，才认为真的断了。 */
+  private static readonly linkSilentMs = 8000;
+  /** 链路中断超过这个时长后又恢复，被控端可能已因收不到心跳而停推画面。 */
+  private static readonly linkOutageMs = 3000;
+  private static readonly videoResumeMs = 5000;
+  private static readonly undecodableMs = 6000;
   private static readonly candidateSendAttempts = 3;
   private static readonly candidateRetryDelayMs = 300;
 
@@ -322,6 +349,8 @@ export class BrowserRemoteSession {
   private iceServerCount = 0;
   private localCandidateCounts = emptyCandidateCounts();
   private remoteCandidateCounts = emptyCandidateCounts();
+  private inputSentCount = 0;
+  private streamWatch: StreamWatch = createStreamWatch();
   private remoteStream: MediaStream | null = null;
   private remoteDisplayId: number | undefined;
   private remoteInputDisplayId: number | undefined;
@@ -363,6 +392,13 @@ export class BrowserRemoteSession {
       dataChannels: { ...this.state.dataChannels },
       debugEvents: [...this.debugEvents],
       inboundVideo: this.state.inboundVideo ? { ...this.state.inboundVideo } : undefined,
+      input: this.peer
+        ? {
+            format: isDesktopPlatform(this.targetPlatform) ? "desktop_json" : "mobile_protobuf",
+            targetPlatform: this.targetPlatform,
+            sentCount: this.inputSentCount,
+          }
+        : undefined,
       selectedCandidatePair: this.state.selectedCandidatePair ? { ...this.state.selectedCandidatePair } : undefined,
       transport: this.state.transport ? { ...this.state.transport } : undefined,
       videoElement: this.state.videoElement ? { ...this.state.videoElement } : undefined,
@@ -414,6 +450,8 @@ export class BrowserRemoteSession {
     this.heldMouseButtons.clear();
     this.previousStatsSample = undefined;
     this.previousVideoElementSample = undefined;
+    this.inputSentCount = 0;
+    this.streamWatch = createStreamWatch();
     this.setState({
       appControlId: "",
       connectionPath: "unknown",
@@ -566,6 +604,12 @@ export class BrowserRemoteSession {
     this.sendInputData(buildStreamerTextInputMessage(content));
   }
 
+  // 粘贴或发送整段文本。桌面被控端只认控制通道上的 text_input，发到 TEXT 通道不会上屏。
+  sendTypedText(text: string): void {
+    if (isDesktopPlatform(this.targetPlatform)) this.sendTextInput(text);
+    else this.sendTextData(text);
+  }
+
   releaseAllInputs(): void {
     // 兜底：把当前“按住”的鼠标键与键盘键全部抬起。避免失焦 / 右键菜单 / 系统快捷键吞掉
     // pointerup/keyup 后，在被控端留下卡住的按键（右键卡死、Alt 卡死等）。
@@ -599,6 +643,11 @@ export class BrowserRemoteSession {
     const previousFlowStatus = this.state.videoFlow?.status;
     const selectedCandidatePair = readSelectedCandidatePair(report);
     const inboundVideo = readInboundVideoStats(report);
+    const streamLoss = this.detectStreamLoss({
+      inboundVideo,
+      sampledAtMs,
+      selectedCandidatePair: selectedCandidatePair.pair,
+    });
     const videoFlow = diagnoseVideoFlow({
       nowMs: sampledAtMs,
       previous: this.previousStatsSample,
@@ -620,10 +669,12 @@ export class BrowserRemoteSession {
       connectionPath: selectedCandidatePair.connectionPath,
       inboundVideo,
       selectedCandidatePair: selectedCandidatePair.pair,
+      streamLoss,
       videoFlow,
     });
     this.recordDebugEvent("stats", videoFlow.title, {
       status: videoFlow.status,
+      streamLoss,
       delta: videoFlow.delta,
       inboundVideo,
       selectedCandidatePair: selectedCandidatePair.pair,
@@ -720,6 +771,14 @@ export class BrowserRemoteSession {
         this.processedSignalEventIds.add(event.id);
         continue;
       }
+      if (SESSION_END_EVENTS.has(event.event) && this.state.stage === "connected") {
+        this.processedSignalEventIds.add(event.id);
+        // 重连后 UU 会让上一轮的 ice_id 离开，那不是在说当前会话。
+        if (fromPreviousAttempt || !this.isCurrentEndSignal(event.payload)) continue;
+        this.recordDebugEvent("signal", `UU 通知本次远控已结束（${event.event}）`, summarizeSignalEvent(event));
+        this.setState({ ...this.state, endedBy: event.event });
+        return;
+      }
       if (event.event === "forward_setting" || event.event === "device_capability") {
         this.applyRemoteDisplayCapability(event);
         this.processedSignalEventIds.add(event.id);
@@ -734,6 +793,12 @@ export class BrowserRemoteSession {
       if (asRecord(event.payload)?.app_control_id === this.appControlId) return event.id;
     }
     return undefined;
+  }
+
+  private isCurrentEndSignal(payload: unknown): boolean {
+    const record = (Array.isArray(payload) ? payload : [payload]).map(asRecord).find((item) => item !== null) ?? null;
+    const iceId = readStringField(record, "ice_id", "iceId") ?? readStringField(asRecord(record?.data), "ice_id", "iceId");
+    return matchesScopedString(iceId, this.iceId);
   }
 
   private resetTransportTracking(): void {
@@ -795,6 +860,63 @@ export class BrowserRemoteSession {
     }
     // disconnected 往往几秒内自愈；真断了由既有的断流检测处理，这里不抢着判失败。
     return { ...base, status: this.transportEverConnected ? "connected" : "connecting" };
+  }
+
+  private detectStreamLoss(current: StreamSample): BrowserRemoteStreamLoss | undefined {
+    const watch = this.streamWatch;
+    const previous = this.previousStatsSample;
+    const controlActive = watch.controlActive;
+    watch.controlActive = false;
+    // 还没出过画面时，由通道超时（transport）负责，这里不插手。
+    if (!previous?.inboundVideo || !current.inboundVideo) return undefined;
+
+    const now = current.sampledAtMs;
+    const packetsAdvanced =
+      hasChanged(previous.inboundVideo.packetsReceived, current.inboundVideo.packetsReceived) ||
+      hasChanged(previous.inboundVideo.bytesReceived, current.inboundVideo.bytesReceived);
+    const frames = current.inboundVideo.framesDecoded ?? current.inboundVideo.framesReceived;
+    const previousFrames = previous.inboundVideo.framesDecoded ?? previous.inboundVideo.framesReceived;
+    // 浏览器不报帧数时退回看包数，免得把正常画面当成解不出。
+    const framesAdvanced = frames === undefined ? packetsAdvanced : hasChanged(previousFrames, frames);
+    const linkActive =
+      framesAdvanced ||
+      packetsAdvanced ||
+      controlActive ||
+      hasChanged(previous.selectedCandidatePair?.bytesReceived, current.selectedCandidatePair?.bytesReceived);
+
+    if (linkActive) {
+      if (watch.silentSinceMs !== undefined && now - watch.silentSinceMs >= BrowserRemoteSession.linkOutageMs) {
+        watch.resumedAtMs = now;
+      }
+      watch.silentSinceMs = undefined;
+    } else {
+      watch.silentSinceMs ??= previous.sampledAtMs;
+    }
+    if (framesAdvanced) watch.resumedAtMs = undefined;
+    if (framesAdvanced || !packetsAdvanced) watch.undecodableSinceMs = undefined;
+    else watch.undecodableSinceMs ??= previous.sampledAtMs;
+
+    if (watch.silentSinceMs !== undefined && now - watch.silentSinceMs >= BrowserRemoteSession.linkSilentMs) return "link_silent";
+    if (watch.resumedAtMs !== undefined && now - watch.resumedAtMs >= BrowserRemoteSession.videoResumeMs) return "video_not_resumed";
+    if (watch.undecodableSinceMs !== undefined && now - watch.undecodableSinceMs >= BrowserRemoteSession.undecodableMs) {
+      return "undecodable";
+    }
+    return undefined;
+  }
+
+  // 被控端对 100ms 心跳的回包是最灵敏的链路信号：信令轮询被网络卡住时，靠它也能发现中断。
+  private noteControlActivity(nowMs: number): void {
+    const watch = this.streamWatch;
+    watch.controlActive = true;
+    watch.firstControlAtMs ??= nowMs;
+    watch.controlCount += 1;
+    if (watch.lastControlAtMs !== undefined) {
+      // 只有平时回包密集的连接，长间隔才说明中断；本来就偶尔来一条的不算。
+      const averageGapMs = (watch.lastControlAtMs - watch.firstControlAtMs) / watch.controlCount;
+      const steady = watch.controlCount > 20 && averageGapMs < 1000;
+      if (steady && nowMs - watch.lastControlAtMs >= BrowserRemoteSession.linkOutageMs) watch.resumedAtMs = nowMs;
+    }
+    watch.lastControlAtMs = nowMs;
   }
 
   private createStreamerDataChannels(peer: BrowserRemotePeerConnection): void {
@@ -1133,6 +1255,7 @@ export class BrowserRemoteSession {
   }
 
   private recordDataChannelMessage(label: StreamerDataChannelLabel, data: unknown): void {
+    if (label === STREAMER_DATA_CHANNEL_LABELS.control) this.noteControlActivity(this.now());
     const decodedControlMessage =
       label === STREAMER_DATA_CHANNEL_LABELS.control ? this.decodeControlDataChannelMessage(data) : undefined;
     if (decodedControlMessage) this.handleControlDataMessage(decodedControlMessage);
@@ -1273,6 +1396,7 @@ export class BrowserRemoteSession {
           displayId: inputDisplayId,
         });
     this.sequence += 1;
+    this.inputSentCount += 1;
     this.sendDataChannel(STREAMER_DATA_CHANNEL_LABELS.control, payload, {
       summary: "发送控制输入",
       details: {
@@ -1378,6 +1502,30 @@ export class BrowserRemoteSession {
     });
     this.recordDebugEvent("signal", "记录受控端显示器", { displayId });
   }
+}
+
+type StreamSample = {
+  inboundVideo?: BrowserRemoteInboundVideoStats;
+  sampledAtMs: number;
+  selectedCandidatePair?: BrowserRemoteSelectedCandidatePair;
+};
+
+type StreamWatch = {
+  controlActive: boolean;
+  controlCount: number;
+  firstControlAtMs?: number;
+  lastControlAtMs?: number;
+  silentSinceMs?: number;
+  resumedAtMs?: number;
+  undecodableSinceMs?: number;
+};
+
+function createStreamWatch(): StreamWatch {
+  return { controlActive: false, controlCount: 0 };
+}
+
+function hasChanged(previous: number | undefined, current: number | undefined): boolean {
+  return current !== undefined && current !== previous;
 }
 
 function emptyCandidateCounts(): BrowserRemoteCandidateCounts {
@@ -1501,11 +1649,22 @@ function diagnoseVideoFlow(input: {
     };
   }
 
-  const rtpDelta = positive(delta.packetsReceived) || positive(delta.bytesReceived) || positive(delta.candidateBytesReceived);
+  // 只看视频自己的包：整条链路的字节数还包含心跳回包，桌面静止时也一直在涨，不能算“有画面却解不出”。
+  const rtpDelta = positive(delta.packetsReceived) || positive(delta.bytesReceived);
   if (rtpDelta) {
     return {
       status: "decode_stalled",
       title: "RTP 仍在收包，解码帧未增长",
+      detail: formatVideoFlowDelta(cleanDelta),
+      delta: cleanDelta,
+      updatedAtMs: input.nowMs,
+    };
+  }
+
+  if (positive(delta.candidateBytesReceived)) {
+    return {
+      status: "receiving",
+      title: "画面静止（链路正常）",
       detail: formatVideoFlowDelta(cleanDelta),
       delta: cleanDelta,
       updatedAtMs: input.nowMs,

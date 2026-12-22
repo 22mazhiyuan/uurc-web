@@ -14,8 +14,34 @@ export function flattenDeviceGroups(input: unknown): UuDeviceGroups {
   };
 }
 
+export function findDevice(devices: UuDeviceGroups, deviceId: string): UuDevice | null {
+  return (
+    [...devices.desktopDevices, ...devices.mobileDevices, ...devices.tvDevices].find((device) => device.deviceId === deviceId) ?? null
+  );
+}
+
 export function pickControllableDesktop(devices: UuDevice[], excludedDeviceId = ""): UuDevice | null {
   return devices.find((device) => device.controllable && device.deviceId !== excludedDeviceId) ?? devices.find((device) => device.controllable) ?? null;
+}
+
+const PLATFORM_WINDOWS = 1;
+const PLATFORM_MAC = 4;
+
+/**
+ * 决定键鼠输入用哪种报文：桌面端（Windows / macOS）认裸 JSON，移动端认 protobuf。
+ *
+ * 不能只看 platform 数字：它可能缺失，也可能是 1/4 以外的值。一旦把 Windows 误判成移动端，
+ * 被控端会静默丢弃全部键鼠，画面却照常播放。所以桌面分组里的设备一律按桌面发，
+ * 只有明确标成 macOS 的才用 Mac 键位，其余都按 Windows。
+ */
+export function resolveInputPlatform(devices: UuDeviceGroups, deviceId: string): number | undefined {
+  const handheld = [...devices.mobileDevices, ...devices.tvDevices].find((device) => device.deviceId === deviceId);
+  if (handheld) return handheld.platform;
+
+  const desktop = devices.desktopDevices.find((device) => device.deviceId === deviceId);
+  const rawPlatform = desktop?.raw.platform;
+  const isMac = desktop?.platform === PLATFORM_MAC || (typeof rawPlatform === "string" && /mac|darwin/i.test(rawPlatform));
+  return isMac ? PLATFORM_MAC : PLATFORM_WINDOWS;
 }
 
 function toDevices(value: unknown): UuDevice[] {

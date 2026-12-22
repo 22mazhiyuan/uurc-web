@@ -17,9 +17,11 @@ export function RemoteControlDiagnosticsDrawer({
   effectiveConnectionRouteLabel,
   iceControlStatusLabel,
   inboundVideoStatsLabel,
+  inputChannelLabel,
   inputControlActive,
   joinModeLabel,
   networkSwitchSummary,
+  onCopyDiagnostics,
   remoteBootstrap,
   roomDebugPayload,
   roomJoinModeDebugLabel,
@@ -52,9 +54,11 @@ export function RemoteControlDiagnosticsDrawer({
   | "effectiveConnectionRouteLabel"
   | "iceControlStatusLabel"
   | "inboundVideoStatsLabel"
+  | "inputChannelLabel"
   | "inputControlActive"
   | "joinModeLabel"
   | "networkSwitchSummary"
+  | "onCopyDiagnostics"
   | "remoteBootstrap"
   | "roomDebugPayload"
   | "roomJoinModeDebugLabel"
@@ -101,14 +105,18 @@ export function RemoteControlDiagnosticsDrawer({
         <StatusRow label="控制通道" value={controlChannelLabel} />
         <StatusRow label="文本通道" value={textChannelLabel} />
         <StatusRow label="输入控制" value={inputControlActive ? "控制中" : "仅查看"} />
+        <StatusRow label="输入发送" value={inputChannelLabel} />
         <StatusRow label="房间释放" value={roomReleaseLabel} />
         <StatusRow label="释放详情" value={roomReleaseDetail} />
       </div>
+      <button type="button" className="secondary-button" onClick={onCopyDiagnostics}>
+        复制诊断信息
+      </button>
       <ReadinessStrip diagnostics={signalReadiness} />
       <details className="protocol-details">
         <summary>协议细节</summary>
         <div className="status-list compact transport-details">
-          <StatusRow label="Headers" value={signalHeaderSummary} />
+          <StatusRow label="请求头（固定值）" value={signalHeaderSummary} />
           <StatusRow label="事件" value={remoteBootstrap ? remoteBootstrap.signalEvents.join(", ") : "-"} />
           <StatusRow label="事件日志" value={String(signalEvents.length)} />
           <StatusRow label="未知事件" value={unexpectedSignalEventSummary} />

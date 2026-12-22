@@ -1,5 +1,6 @@
 import { RemoteSignalSession } from "./signalSession";
 import type { RemoteSignalSession as RemoteSignalSessionClass } from "./signalSession";
+import { SIGNAL_SESSION_HEADER, isSignalSessionId } from "@uurc/shared/constants";
 import { createRuntimeProfile } from "@uurc/shared/runtimeProfile";
 import {
   assertAllowedUuApiPath,
@@ -75,11 +76,19 @@ async function handleUuProxy(request: Request): Promise<Response> {
 
 async function handleRemoteApi(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
-  const session = env.REMOTE_SIGNAL_SESSION.getByName("main");
 
   if (url.pathname === "/api/remote/bootstrap") {
     return json({ error: "Cloudflare Worker stores room bootstrap in the browser session. Use the frontend flow to join a room first." }, { status: 404 });
   }
+
+  // 每个页面一个独立的信令会话。共用一个时，后连的页面会顶掉前一个的信令连接：前一个收不到
+  // “被接管”的通知，继续攥着控制权，后一个就只有画面；两边的重连请求还会互相发进对方的房间。
+  // 随机的会话 ID 同时起到隔离作用：不知道 ID 就读不到、也操作不了别人的远控。
+  const sessionId = request.headers.get(SIGNAL_SESSION_HEADER);
+  if (!isSignalSessionId(sessionId)) {
+    return json({ error: "页面版本已更新，请刷新后重新连接" }, { status: 400 });
+  }
+  const session = env.REMOTE_SIGNAL_SESSION.getByName(`page:${sessionId}`);
   if (url.pathname === "/api/remote/signal/start" && request.method === "POST") {
     return json(await session.start(await readJson(request)));
   }

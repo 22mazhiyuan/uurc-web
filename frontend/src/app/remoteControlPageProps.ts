@@ -57,6 +57,7 @@ export interface RemoteControlPageProps {
   hasRemoteVideo: boolean;
   iceControlStatusLabel: string;
   inboundVideoStatsLabel: string;
+  inputChannelLabel: string;
   inputControlActive: boolean;
   inputControlLabel: string;
   joinModeLabel: string;

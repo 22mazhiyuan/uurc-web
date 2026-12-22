@@ -1,3 +1,4 @@
+import { SIGNAL_SESSION_HEADER } from "@uurc/shared/constants";
 import type {
   AuthStatus,
   LoginState,
@@ -113,7 +114,29 @@ export async function getRemoteBootstrap(): Promise<RemoteControlBootstrap> {
   return getRemoteBootstrapFromFrontend();
 }
 
+// 每次打开页面生成一个，不持久化：复制标签页会连同 sessionStorage 一起复制，两个页面又会共用同一个会话。
+let signalSessionId = "";
+let signalGatewayInUse = false;
+
+function getSignalSessionId(): string {
+  // 知道 ID 就能操作对应的远控，必须用密码学随机数。
+  signalSessionId ||= Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return signalSessionId;
+}
+
+/** 页面关闭时调用：立刻断开信令，UU 才会马上释放占用，不用等 Worker 几分钟后的闲置清理。 */
+export function releaseRemoteSignalOnExit(): void {
+  if (!signalGatewayInUse) return;
+  signalGatewayInUse = false;
+  void fetch("/api/remote/signal", {
+    method: "DELETE",
+    keepalive: true,
+    headers: { [SIGNAL_SESSION_HEADER]: getSignalSessionId() },
+  }).catch(() => undefined);
+}
+
 export async function startRemoteSignalGateway(input: RemoteSignalGatewayStartRequest = {}): Promise<RemoteSignalGatewayStatus> {
+  signalGatewayInUse = true;
   return apiRequest<RemoteSignalGatewayStatus>("/api/remote/signal/start", {
     method: "POST",
     body: JSON.stringify({
@@ -128,6 +151,7 @@ export async function getRemoteSignalGatewayStatus(): Promise<RemoteSignalGatewa
 }
 
 export async function stopRemoteSignalGateway(): Promise<RemoteSignalGatewayStatus> {
+  signalGatewayInUse = false;
   return apiRequest<RemoteSignalGatewayStatus>("/api/remote/signal", {
     method: "DELETE",
   });
@@ -160,6 +184,7 @@ async function apiRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(path.startsWith("/api/remote/") ? { [SIGNAL_SESSION_HEADER]: getSignalSessionId() } : {}),
       ...(init.headers ?? {}),
     },
   });

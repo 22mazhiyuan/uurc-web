@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildRemoteDiagnosticsReport,
   createIdleBrowserRemoteState,
+  formatInputChannel,
   toRemoteMousePosition,
 } from "../src/remote/remoteControlUiModel.js";
 
@@ -51,6 +52,14 @@ describe("buildRemoteDiagnosticsReport", () => {
     for (const secret of ["turn-user", "turn-pass", "59.111.20.30", "2408:8000", "control-secret", "client-secret"]) {
       expect(report).not.toContain(secret);
     }
+  });
+});
+
+describe("formatInputChannel", () => {
+  it("shows which wire format input is really sent in", () => {
+    expect(formatInputChannel(undefined)).toBe("-");
+    expect(formatInputChannel({ format: "desktop_json", targetPlatform: 1, sentCount: 12 })).toBe("桌面格式 · Windows · 已发送 12 条");
+    expect(formatInputChannel({ format: "mobile_protobuf", sentCount: 3 })).toBe("移动端格式 · 平台未知 · 已发送 3 条");
   });
 });
 

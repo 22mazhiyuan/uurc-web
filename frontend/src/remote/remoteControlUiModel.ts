@@ -326,9 +326,13 @@ export function getRoomJoinFailureMessage(result: RoomJoinResult | null): string
   return `服务端拒绝加入房间：${reason}`;
 }
 
+/** UU 以“正在被远控中”拒绝了普通加入，只有接管才能进去。 */
+export function isRoomOccupiedRefusal(result: RoomJoinResult | null): boolean {
+  return Boolean(result && !result.roomConfigSummary && result.upstream.body.code === 2002);
+}
+
 export function getRoomJoinFailureTakeoverHint(result: RoomJoinResult | null, forceJoin: boolean): string {
-  if (forceJoin || !result || result.roomConfigSummary) return "";
-  return result.upstream.body.code === 2002 ? "选择接管后重试。" : "";
+  return !forceJoin && isRoomOccupiedRefusal(result) ? "选择接管后重试。" : "";
 }
 
 function safeHeaderKeys(value: unknown): string[] {
@@ -487,6 +491,16 @@ export function formatVideoFlow(state: BrowserRemoteSessionState): string {
     default:
       return "等待画面";
   }
+}
+
+const INPUT_PLATFORM_LABELS: Record<number, string> = { 1: "Windows", 4: "macOS" };
+
+/** 桌面被控端只认桌面格式；这里若显示移动端格式，键鼠一定不会有反应。 */
+export function formatInputChannel(input: BrowserRemoteSessionState["input"]): string {
+  if (!input) return "-";
+  const platform = input.targetPlatform === undefined ? "平台未知" : INPUT_PLATFORM_LABELS[input.targetPlatform] ?? `平台 ${input.targetPlatform}`;
+  const format = input.format === "desktop_json" ? "桌面格式" : "移动端格式";
+  return `${format} · ${platform} · 已发送 ${input.sentCount} 条`;
 }
 
 export function formatVideoElement(sample: BrowserRemoteSessionState["videoElement"]): string {
@@ -786,7 +800,8 @@ export function buildRemoteDiagnosticsReport(input: RemoteDiagnosticsReportInput
     `ICE 服务器: ${summarizeIceServerUrls(controlResult) || "未下发"}`,
     `路径: 设置=${input.routeLabel} 实际=${state.connectionPath} force_relay=${controlResult?.forceRelay ?? "-"} relay_type=${controlResult?.relayInsType ?? "-"}`,
     `跨境: international_connect=${input.internationalConnect ?? "-"} UU识别主控=${formatPeerRegion(controlResult?.subscriber)} UU识别被控=${formatPeerRegion(controlResult?.publisher)}`,
-    `画面: 轨道=${state.remoteTrackCount} 状态=${videoFlow?.status ?? "-"} 解码帧=${state.inboundVideo?.framesDecoded ?? "-"} 控制通道=${input.controlChannelState}`,
+    `画面: 轨道=${state.remoteTrackCount} 状态=${videoFlow?.status ?? "-"} 断流=${state.streamLoss ?? "-"} 解码帧=${state.inboundVideo?.framesDecoded ?? "-"} 控制通道=${input.controlChannelState}`,
+    `输入: ${formatInputChannel(state.input)}`,
     `信令: blocker=${input.signalBlocker ?? "-"} 终止=${input.terminalSignal ?? "-"}`,
     `浏览器: ${input.userAgent}`,
   ];

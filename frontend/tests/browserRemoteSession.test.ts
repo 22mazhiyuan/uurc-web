@@ -1782,6 +1782,91 @@ describe("BrowserRemoteSession", () => {
     expect(api.soacCalls.map((call) => call.type)).toEqual(["offer", "restart_ice"]);
   });
 
+  it("notices when UU ends this session but not when it retires an earlier attempt", async () => {
+    const peer = new FakePeerConnection();
+    const session = new BrowserRemoteSession({ api: new FakeRemoteApi(), createPeerConnection: () => peer });
+    await session.start({ appControlId: "control-2", appDataBase64: "Cg==", streamerData: "{}" });
+    const leave = (id: number, iceId: string) => signalEvent(id, "leave", [{ ice_id: iceId, "ntes-trace-id": "kick" }]);
+    const answer = { client_id: "controlled-1", data: { type: "answer", sdp: "v=0 answer", ice_id: "ice-1" } };
+
+    // answer 之前的 leave 由“被控端未应答”那条提示负责。
+    await session.applySignalEvents([controlEvent(5, "control-2"), leave(6, "ice-1")]);
+    expect(session.getState().endedBy).toBeUndefined();
+
+    await session.applySignalEvents([leave(3, "ice-1"), controlEvent(5, "control-2"), soacEvent(7, answer), leave(8, "ice-0")]);
+    expect(session.getState()).toMatchObject({ stage: "connected" });
+    expect(session.getState().endedBy).toBeUndefined();
+
+    await session.applySignalEvents([leave(9, "ice-1")]);
+    expect(session.getState().endedBy).toBe("leave");
+  });
+
+  it("does not call a still desktop or a short outage a lost stream", async () => {
+    const watch = await startStreamWatch();
+    await watch.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+
+    // 桌面静止：没有新的视频包，但心跳回包让链路字节数一直在涨。
+    for (let tick = 1; tick <= 20; tick += 1) {
+      await watch.sample({ frames: 10, packets: 100, linkBytes: 1000 + tick * 50 });
+    }
+    expect(watch.session.getState()).toMatchObject({ videoFlow: { status: "receiving", title: "画面静止（链路正常）" } });
+    expect(watch.session.getState().streamLoss).toBeUndefined();
+
+    // 断 4.5 秒后画面自己恢复。
+    for (let tick = 0; tick < 3; tick += 1) await watch.sample({ frames: 10, packets: 100, linkBytes: 2000 });
+    expect(watch.session.getState().streamLoss).toBeUndefined();
+    for (let tick = 1; tick <= 6; tick += 1) {
+      await watch.sample({ frames: 10 + tick * 30, packets: 100 + tick * 90, linkBytes: 2000 + tick * 9000 });
+      expect(watch.session.getState().streamLoss).toBeUndefined();
+    }
+  });
+
+  it("reports the stream as lost once the link stays silent, video never resumes, or frames cannot be decoded", async () => {
+    const silent = await startStreamWatch();
+    await silent.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+    for (let tick = 0; tick < 5; tick += 1) await silent.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+    expect(silent.session.getState().streamLoss).toBeUndefined();
+    await silent.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+    expect(silent.session.getState().streamLoss).toBe("link_silent");
+
+    const stopped = await startStreamWatch();
+    await stopped.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+    for (let tick = 0; tick < 3; tick += 1) await stopped.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+    for (let tick = 1; tick <= 5; tick += 1) await stopped.sample({ frames: 10, packets: 100, linkBytes: 1000 + tick * 50 });
+    expect(stopped.session.getState().streamLoss).toBe("video_not_resumed");
+
+    const undecodable = await startStreamWatch();
+    await undecodable.sample({ frames: 10, packets: 100, linkBytes: 1000 });
+    for (let tick = 1; tick <= 4; tick += 1) {
+      await undecodable.sample({ frames: 10, packets: 100 + tick * 90, linkBytes: 1000 + tick * 9000 });
+    }
+    expect(undecodable.session.getState().streamLoss).toBe("undecodable");
+  });
+
+  it("pastes text the way each kind of target understands and reports the format in use", async () => {
+    const paste = async (targetPlatform: number) => {
+      const peer = new FakePeerConnection();
+      const session = new BrowserRemoteSession({ api: new FakeRemoteApi(), createPeerConnection: () => peer });
+      await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}", targetPlatform });
+      session.sendTypedText("你好");
+      return {
+        control: peer.channels.get(STREAMER_DATA_CHANNEL_LABELS.control)!.sent,
+        text: peer.channels.get(STREAMER_DATA_CHANNEL_LABELS.text)!.sent,
+        input: session.getState().input,
+      };
+    };
+
+    const windows = await paste(1);
+    expect(windows.control).toEqual([buildStreamerTextInputMessage("你好")]);
+    expect(windows.text).toEqual([]);
+    expect(windows.input).toEqual({ format: "desktop_json", targetPlatform: 1, sentCount: 1 });
+
+    const android = await paste(2);
+    expect(android.control).toEqual([]);
+    expect(android.text).toHaveLength(1);
+    expect(android.input).toMatchObject({ format: "mobile_protobuf", targetPlatform: 2 });
+  });
+
   it("does not report the transport as connected just because the answer arrived", async () => {
     let now = 1_000;
     const peer = new FakePeerConnection();
@@ -1895,6 +1980,28 @@ function soacEvent(id: number, payload: unknown): RemoteSignalGatewayEvent {
     event: "soac",
     receivedAt: "2026-05-15T00:00:00.000Z",
     payload: [payload],
+  };
+}
+
+function signalEvent(id: number, event: string, payload: unknown): RemoteSignalGatewayEvent {
+  return { id, direction: "inbound", event, receivedAt: "2026-05-15T00:00:00.000Z", payload };
+}
+
+// 每次采样前进 1.5 秒，与页面的轮询节奏一致。
+async function startStreamWatch() {
+  let now = 1_000;
+  const peer = new FakePeerConnection();
+  const session = new BrowserRemoteSession({ api: new FakeRemoteApi(), createPeerConnection: () => peer, now: () => now });
+  await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}", targetPlatform: 1 });
+  return {
+    session,
+    async sample({ frames, packets, linkBytes }: { frames: number; packets: number; linkBytes: number }): Promise<void> {
+      now += 1_500;
+      const stats = makeInboundVideoStats({ packetsReceived: packets, bytesReceived: packets * 1000, framesDecoded: frames });
+      stats.set("pair-1", { ...stats.get("pair-1"), bytesReceived: linkBytes });
+      peer.stats = stats;
+      await session.refreshConnectionStats();
+    },
   };
 }
 

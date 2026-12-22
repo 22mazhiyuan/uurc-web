@@ -40,6 +40,9 @@ const ENGINE_IO_PONG = "3";
 const ENGINE_IO_MESSAGE = "4";
 const ENGINE_IO_BINARY_FRAME_PREFIX = 0x04;
 
+// 页面连着时每 1.5 秒轮询一次；这么久没有任何请求，说明页面已经关了。
+const CLIENT_IDLE_MS = 3 * 60 * 1000;
+
 type JsonRecord = Record<string, unknown>;
 
 type SignalSessionEnv = Record<string, never>;
@@ -77,10 +80,37 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   private pendingAcks = new Map<number, PendingAck>();
   private pendingBinaryPacket: PendingBinaryPacket | null = null;
   private manualClose = false;
+  private storageReady = false;
+  private lastClientSeenAt = 0;
 
   constructor(ctx: DurableObjectState, env: SignalSessionEnv) {
     super(ctx, env);
     this.ctx.blockConcurrencyWhile(async () => {
+      this.status = this.readStoredStatus() ?? createIdleSignalGatewayStatus();
+      if (!this.readStoredStatus()) {
+        this.writeStatus(this.status);
+      }
+    });
+  }
+
+  // 页面关掉后没有人会来断开上游连接，它会一直占着 UU 房间，下次进来就显示“被占用”。
+  // 每次打开页面都是新的会话对象，所以还要清空存储，否则信令记录（含 SDP）会一直留着。
+  async alarm(): Promise<void> {
+    const idleMs = Date.now() - this.lastClientSeenAt;
+    if (idleMs < CLIENT_IDLE_MS) {
+      await this.ctx.storage.setAlarm(Date.now() + CLIENT_IDLE_MS - idleMs);
+      return;
+    }
+    await this.closeSocket();
+    this.status = null;
+    this.storageReady = false;
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+
+  private get sql(): SqlStorage {
+    if (!this.storageReady) {
+      this.storageReady = true;
       this.ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS signal_state (
           key TEXT PRIMARY KEY,
@@ -94,14 +124,13 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
           payload_json TEXT NOT NULL
         );
       `);
-      this.status = this.readStoredStatus() ?? createIdleSignalGatewayStatus();
-      if (!this.readStoredStatus()) {
-        this.writeStatus(this.status);
-      }
-    });
+      void this.ctx.storage.setAlarm(Date.now() + CLIENT_IDLE_MS);
+    }
+    return this.ctx.storage.sql;
   }
 
   async getStatus(): Promise<RemoteSignalGatewayStatus> {
+    this.lastClientSeenAt = Date.now();
     const status = this.readStatus();
     if (status.status === "connected" && !this.socket) {
       return this.setStatus({
@@ -115,6 +144,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   async getEvents(): Promise<RemoteSignalGatewayEvent[]> {
+    this.lastClientSeenAt = Date.now();
     return this.readEvents();
   }
 
@@ -126,6 +156,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   async start(input: RemoteSignalGatewayStartRequest = {}): Promise<RemoteSignalGatewayStatus> {
+    this.lastClientSeenAt = Date.now();
     const roomConfig = normalizeSignalGatewayRoomConfig(input.roomConfig);
     if (!roomConfig) {
       return this.setStatus({
@@ -137,7 +168,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
     }
 
     await this.closeSocket();
-    this.ctx.storage.sql.exec("DELETE FROM signal_events");
+    this.sql.exec("DELETE FROM signal_events");
     this.pendingAcks.clear();
     this.pendingBinaryPacket = null;
     this.nextAckId = 0;
@@ -177,7 +208,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
 
   async stop(): Promise<RemoteSignalGatewayStatus> {
     await this.closeSocket();
-    this.ctx.storage.sql.exec("DELETE FROM signal_events");
+    this.sql.exec("DELETE FROM signal_events");
     return this.setStatus({
       ...createIdleSignalGatewayStatus(),
       status: "closed",
@@ -495,7 +526,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   private readStoredStatus(): RemoteSignalGatewayStatus | null {
-    const row = this.ctx.storage.sql
+    const row = this.sql
       .exec<{ value: string }>("SELECT value FROM signal_state WHERE key = ?", "status")
       .toArray()[0];
     if (!row?.value) return null;
@@ -513,7 +544,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   private writeStatus(status: RemoteSignalGatewayStatus): void {
-    this.ctx.storage.sql.exec(
+    this.sql.exec(
       "INSERT OR REPLACE INTO signal_state (key, value) VALUES (?, ?)",
       "status",
       JSON.stringify(status),
@@ -521,7 +552,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   private readEvents(): RemoteSignalGatewayEvent[] {
-    return this.ctx.storage.sql
+    return this.sql
       .exec<{
         id: number;
         direction: RemoteSignalGatewayEventDirection;
@@ -543,14 +574,14 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   private recordEvent(input: Omit<RemoteSignalGatewayEvent, "id" | "receivedAt">): void {
-    this.ctx.storage.sql.exec(
+    this.sql.exec(
       "INSERT INTO signal_events (direction, event, received_at, payload_json) VALUES (?, ?, ?, ?)",
       input.direction,
       input.event,
       new Date().toISOString(),
       JSON.stringify(input.payload ?? null),
     );
-    this.ctx.storage.sql.exec(
+    this.sql.exec(
       "DELETE FROM signal_events WHERE id NOT IN (SELECT id FROM signal_events ORDER BY id DESC LIMIT ?)",
       SIGNAL_GATEWAY_MAX_EVENTS,
     );

@@ -119,7 +119,7 @@
 ### D. 安全（按要求，鉴权问题仅记录、不处理）
 
 - 后端网关**无鉴权**且默认 `HOST=0.0.0.0`：自建本地无虞；公网暴露需在文档明确「仅本机/可信网络」。
-- **单会话全局状态**（`RemoteControlService` 单例 / DO `getByName("main")`）：无多租户隔离，多人同时用会互相覆盖。建议文档化或按 sessionId 路由。
+- **单会话全局状态**（`RemoteControlService` 单例）：Node 后端无多租户隔离，多人同时用会互相覆盖。Cloudflare Worker 已改为每个页面一个独立的信令会话（按 `X-UURC-Session` 路由）。
 - 正向项：UU API 路径白名单、wisp 目标主机白名单 + 禁私网/环回、令牌脱敏，均已做得不错。
 
 ---

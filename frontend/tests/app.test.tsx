@@ -17,6 +17,13 @@ vi.mock("../src/browser/clipboard.js", () => ({
   readLocalClipboardText: readLocalClipboardTextMock,
 }));
 
+// 真实环境里要等原控制端退出（3 秒）；测试里立即继续，只检查有没有等、等在哪一步。
+const waitForPreviousControllerMock = vi.hoisted(() => vi.fn(async () => undefined));
+
+vi.mock("../src/remote/takeover.js", () => ({
+  waitForPreviousController: waitForPreviousControllerMock,
+}));
+
 const authReady = {
   hasState: true,
   missingFields: [],
@@ -43,6 +50,7 @@ let currentSignalServers: string[];
 let signalStartError: boolean;
 let currentIceServers: Array<{ urls: string; username?: string; credential?: string }>;
 let currentControlFailure: { code: number; msg: string } | null;
+let signalSocketAlive: boolean;
 let remoteTrackPlan: Array<{ id: string; kind: "audio" | "video" }>;
 
 describe("App console", () => {
@@ -57,6 +65,7 @@ describe("App console", () => {
     signalStartError = false;
     currentIceServers = [{ urls: "stun:stun.example:3478" }];
     currentControlFailure = null;
+    signalSocketAlive = true;
     remoteTrackPlan = [];
     currentParticipants = [
       {
@@ -99,7 +108,10 @@ describe("App console", () => {
     TestPeerConnection.sentByLabel = {};
     TestPeerConnection.channels = {};
     TestPeerConnection.closed = false;
+    TestPeerConnection.closedPeers = 0;
+    TestPeerConnection.sentText = [];
     TestPeerConnection.statsReports = [];
+    waitForPreviousControllerMock.mockClear();
     readLocalClipboardTextMock.mockReset();
     readLocalClipboardTextMock.mockResolvedValue("");
     window.localStorage.clear();
@@ -933,6 +945,170 @@ describe("App console", () => {
     expect(uuCalls("/api/v1/room/join/by_device/desktop-1")).toHaveLength(1);
   });
 
+  it("recognises its own leftover session, takes it over by itself, and gets desktop input through", async () => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    window.localStorage.setItem("uurc.autoConnect", "true");
+    window.localStorage.setItem("uurc.sdpTransportMode", "plain");
+    // UU 里登记的 client_id 与本地生成的不同，只有 device_id 能认出是自己；设备也没有带 platform。
+    currentParticipants = [
+      { client_id: "room-client", device_id: "web-device-1", alias: "UU Web Controller", platform: 2, user_join_type: 1, controlled_time: 65 },
+    ];
+    const user = userEvent.setup();
+    render(<App />);
+
+    await openOfficeMacControl(user);
+    await screen.findByRole("button", { name: "控制中" });
+
+    expect(uuCalls("/api/v1/room/join/by_device/desktop-1").map((call) => call.body)).toEqual([{ force_join: true }]);
+    expect(document.body.textContent).not.toContain("对方将被断开");
+    // 要在接入信令之前等原会话退出，否则被控端仍把控制权算在旧会话头上。
+    expect(waitForPreviousControllerMock).toHaveBeenCalledTimes(1);
+    const startOrder = vi.mocked(fetch).mock.invocationCallOrder[
+      vi.mocked(fetch).mock.calls.findIndex(([input]) => String(input) === "/api/remote/signal/start")
+    ];
+    expect(waitForPreviousControllerMock.mock.invocationCallOrder[0]).toBeLessThan(startOrder!);
+
+    TestPeerConnection.sentText = [];
+    await user.keyboard("a");
+    expect(TestPeerConnection.sentText).toEqual([
+      '{"action":"kbd_press","key":65,"interrept":true}',
+      '{"action":"kbd_release","key":65,"interrept":true}',
+    ]);
+  });
+
+  it("lets go at once when another controller takes over, without fighting back", async () => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    // 自动连接开着、又是手动接管进来的页面，最容易在被接管后自己连回去。
+    window.localStorage.setItem("uurc.autoConnect", "true");
+    window.localStorage.setItem("uurc.sdpTransportMode", "plain");
+    const user = userEvent.setup();
+    render(<App />);
+
+    await openOfficeMacControl(user);
+    await user.click(getPrimaryAction("开始连接"));
+    await user.click(await within(screen.getByLabelText("远控主流程")).findByRole("button", { name: "接管并开始连接" }));
+    await screen.findByRole("button", { name: "控制中" });
+    // 新的控制端此刻还没在 UU 登记，占用列表是空的。
+    currentParticipants = [];
+    currentRemoteSignalEvents = [
+      ...currentRemoteSignalEvents,
+      {
+        id: 2,
+        direction: "inbound",
+        event: "leave",
+        receivedAt: "2026-05-14T00:00:05.000Z",
+        payload: [{ ice_id: lastControlIceId, "ntes-trace-id": "kick" }],
+      },
+    ];
+
+    expect(await screen.findByRole("alert", undefined, { timeout: 4000 })).toHaveTextContent("控制权已被其他设备接管");
+    expect(TestPeerConnection.closedPeers).toBe(1);
+    // 清理 UU 房间会把刚接管的一方踢掉；自动重连则会变成两边互相抢。
+    expect(uuCalls("/api/v1/room/clear/by_device/desktop-1")).toHaveLength(0);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    expect(requestLog.filter((call) => call.path === "/api/remote/signal/control")).toHaveLength(1);
+  }, 10000);
+
+  it.each([
+    { occupant: "other-device", letsGo: true },
+    { occupant: "web-device-1", letsGo: false },
+  ])("asks UU who is in control when signalling drops silently (occupant: $occupant)", async ({ occupant, letsGo }) => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    currentParticipants = [];
+    const user = userEvent.setup();
+    render(<App />);
+
+    await openOfficeMacControl(user);
+    await startCompatibleConnection(user);
+    await screen.findByRole("button", { name: "控制中" });
+    currentParticipants = [{ client_id: "room-client", device_id: occupant, alias: "UU Web Controller", platform: 2, user_join_type: 1 }];
+    const groupCalls = uuCalls("/api/v1/device/groups/of/my").length;
+    signalSocketAlive = false;
+
+    await waitFor(() => expect(uuCalls("/api/v1/device/groups/of/my").length).toBeGreaterThan(groupCalls), { timeout: 4000 });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(TestPeerConnection.closedPeers).toBe(letsGo ? 1 : 0);
+    expect(screen.queryAllByRole("alert")).toHaveLength(letsGo ? 1 : 0);
+  }, 10000);
+
+  it("checks who is in control right before joining instead of trusting the loaded list", async () => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    currentParticipants = [];
+    const user = userEvent.setup();
+    render(<App />);
+    await openOfficeMacControl(user);
+
+    // 页面加载之后才有别人连上；照着旧列表直接连，画面和控制权就会被拆到两边。
+    currentParticipants = [{ client_id: "other", device_id: "other-device", alias: "同事的手机", platform: 2, user_join_type: 1 }];
+    await startCompatibleConnection(user);
+
+    expect(await screen.findByText(/该设备正被同事的手机/)).toBeInTheDocument();
+    expect(requestLog.filter((call) => call.path === "/api/remote/signal/control")).toHaveLength(0);
+    await user.click(await within(screen.getByLabelText("远控主流程")).findByRole("button", { name: "接管并开始连接" }));
+    await screen.findByRole("button", { name: "控制中" });
+    expect(uuCalls("/api/v1/room/join/by_device/desktop-1").map((call) => call.body)).toEqual([{ force_join: false }, { force_join: true }]);
+  });
+
+  it("joins afresh after a disconnect, without reusing the old room or an earlier takeover", async () => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    const user = userEvent.setup();
+    render(<App />);
+    await openOfficeMacControl(user);
+    await user.click(screen.getByRole("radio", { name: "兼容模式" }));
+    await user.click(screen.getByRole("radio", { name: "接管控制" }));
+    await user.click(getPrimaryAction("接管并开始连接"));
+    await screen.findByRole("button", { name: "控制中" });
+
+    await user.click(screen.getByRole("button", { name: "断开连接" }));
+    await user.click(await within(screen.getByLabelText("远控主流程")).findByRole("button", { name: "开始连接" }));
+
+    await waitFor(() => {
+      expect(uuCalls("/api/v1/room/join/by_device/desktop-1").map((call) => call.body)).toEqual([{ force_join: true }, { force_join: false }]);
+    });
+    expect(await screen.findByText(/该设备正被/)).toBeInTheDocument();
+    expect(requestLog.filter((call) => call.path === "/api/remote/signal/control")).toHaveLength(1);
+  });
+
+  it("offers takeover after UU refuses a normal join because the device is in use", async () => {
+    joinRoomFailure = true;
+    const user = userEvent.setup();
+    render(<App />);
+    await openOfficeMacControl(user);
+
+    await user.click(getPrimaryAction("开始连接"));
+
+    expect(await within(screen.getByLabelText("远控主流程")).findByRole("button", { name: "接管并开始连接" })).toBeEnabled();
+  });
+
+  it("never keeps two live connections from the same page", async () => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    currentParticipants = [];
+    const user = userEvent.setup();
+    render(<App />);
+
+    await openOfficeMacControl(user);
+    await startCompatibleConnection(user);
+    await screen.findByRole("button", { name: "控制中" });
+    expect(TestPeerConnection.closedPeers).toBe(0);
+
+    await user.click(screen.getByRole("button", { name: "手动启动画面" }));
+    await waitFor(() => expect(requestLog.filter((call) => call.path === "/api/remote/signal/control")).toHaveLength(2));
+    expect(TestPeerConnection.closedPeers).toBe(1);
+  });
+
+  it("remembers the chosen picture compatibility mode", async () => {
+    currentParticipants = [];
+    const user = userEvent.setup();
+    const first = render(<App />);
+    await openOfficeMacControl(user);
+    expect(screen.getByRole("radio", { name: "标准模式" })).toBeChecked();
+    await user.click(screen.getByRole("radio", { name: "兼容模式" }));
+    first.unmount();
+
+    render(<App />);
+    expect(await screen.findByRole("radio", { name: "兼容模式" })).toBeChecked();
+  });
+
   it("explains a dead picture channel, retries over wider routes, then stops", async () => {
     vi.stubGlobal("MediaStream", FakeMediaStream);
     vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
@@ -1024,9 +1200,11 @@ describe("App console", () => {
       expect(readLocalClipboardTextMock).toHaveBeenCalledTimes(1);
     });
     await screen.findByText("已读取 14 字符");
-    const textBytesBefore = TestPeerConnection.sentByLabel.TEXT_DATA_CHANNEL?.length ?? 0;
+    // 桌面被控端只认控制通道上的 text_input，发到 TEXT 通道不会上屏。
+    TestPeerConnection.sentText = [];
     await user.click(screen.getByRole("button", { name: "发送到远端" }));
-    expect(TestPeerConnection.sentByLabel.TEXT_DATA_CHANNEL?.length).toBeGreaterThan(textBytesBefore);
+    expect(TestPeerConnection.sentText).toContain('{"action":"text_input","content":"from clipboard"}');
+    expect(TestPeerConnection.sentByLabel.TEXT_DATA_CHANNEL ?? []).toEqual([]);
     expect(screen.getByText("已发送 14 字符到远端")).toBeInTheDocument();
   });
 
@@ -1558,7 +1736,7 @@ async function handleFetch(input: string | URL | Request, init?: RequestInit): P
       analyzeRemoteSignalReadiness({
         events: currentRemoteSignalEvents,
         signalStatus: {
-          status: "connected",
+          status: signalSocketAlive ? "connected" : "closed",
           strategy: "backend_signal_gateway",
           selectedSignalServer: "wss://signal.example",
           signalServers: ["wss://signal.example"],
@@ -1872,6 +2050,8 @@ class TestPeerConnection {
   static lastConfiguration: RTCConfiguration | null = null;
   static sentByLabel: Record<string, number[]> = {};
   static channels: Record<string, RTCDataChannel> = {};
+  static sentText: string[] = [];
+  static closedPeers = 0;
   static closed = false;
   static statsReports: Array<Map<string, Record<string, unknown>>> = [];
   localDescription: RTCSessionDescriptionInit | null = null;
@@ -1892,6 +2072,7 @@ class TestPeerConnection {
       onclose: null,
       onerror: null,
       send: (data: string | Blob | ArrayBuffer | ArrayBufferView) => {
+        if (typeof data === "string") TestPeerConnection.sentText.push(data);
         const bytes = data instanceof ArrayBuffer
           ? data.byteLength
           : ArrayBuffer.isView(data)
@@ -1952,6 +2133,7 @@ class TestPeerConnection {
 
   close(): void {
     TestPeerConnection.closed = true;
+    TestPeerConnection.closedPeers += 1;
   }
 
   static closeDataChannel(label: string): void {

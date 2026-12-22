@@ -1611,12 +1611,16 @@ export const STREAMER_ANDROID_TO_WINDOWS_KEY_CODES: Readonly<Record<number, numb
   55: 188, 56: 190, 68: 192, 69: 189, 70: 187, 71: 219, 72: 221, 73: 220, 74: 186, 75: 222, 76: 191,
   // 修饰键(左右专属 VK):Alt L/R、Shift L/R、Ctrl L/R、Win L/R
   57: 164, 58: 165, 59: 160, 60: 161, 113: 162, 114: 163, 117: 91, 118: 92,
+  // CapsLock -> VK_CAPITAL
+  115: 20,
   // 编辑/导航:Tab、Space、Enter、Backspace、PageUp/Down、Esc、Delete、Home、End、Insert
   61: 9, 62: 32, 66: 13, 67: 8, 92: 33, 93: 34, 111: 27, 112: 46, 122: 36, 123: 35, 124: 45,
   // 功能键 F1-F12 -> VK 0x70-0x7B
   131: 112, 132: 113, 133: 114, 134: 115, 135: 116, 136: 117, 137: 118, 138: 119, 139: 120, 140: 121, 141: 122, 142: 123,
   // 小键盘 0-9 -> VK_NUMPAD0-9 (0x60-0x69)
   144: 96, 145: 97, 146: 98, 147: 99, 148: 100, 149: 101, 150: 102, 151: 103, 152: 104, 153: 105,
+  // 小键盘 / * - + . Enter
+  154: 111, 155: 106, 156: 109, 157: 107, 158: 110, 160: 13,
 } as const;
 
 export interface StreamerTouchSurface {
@@ -1683,11 +1687,12 @@ export function buildStreamerMouseScrollInputMessage(input: BuildStreamerMouseSc
   });
 }
 
+// 浏览器里 deltaY > 0 是向下滚，桌面被控端沿用 Windows 约定，delta_y > 0 是向上滚，所以纵向取反。
 export function buildStreamerMacMouseScrollInputMessage(input: BuildStreamerMouseScrollInputMessageInput): string {
   return JSON.stringify({
     action: STREAMER_DESKTOP_INPUT_EVENT_TYPES.mouseScroll,
     delta_x: Math.round(input.deltaX),
-    delta_y: Math.round(input.deltaY),
+    delta_y: Math.round(-input.deltaY),
   });
 }
 
