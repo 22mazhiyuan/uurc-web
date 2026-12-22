@@ -25,7 +25,7 @@ import {
   encodeStreamerInputMessage,
   encodeStreamerTextMessage,
 } from "@uurc/shared/streamerProtocol";
-import { BrowserRemoteSession } from "../src/remote/browserRemoteSession.js";
+import { BrowserRemoteSession, type BrowserRemoteTransportFailureReason } from "../src/remote/browserRemoteSession.js";
 
 describe("BrowserRemoteSession", () => {
   it("starts the app-compatible browser WebRTC offer flow from a signal control ack", async () => {
@@ -1686,6 +1686,169 @@ describe("BrowserRemoteSession", () => {
     expect(session.getState().videoFlow).toEqual(flowAfterActiveSample);
     expect(session.getState().debugEvents).toHaveLength(eventCountAfterActiveSample);
   });
+  it("holds local candidates until the offer has reached the signal service", async () => {
+    const api = new FakeRemoteApi();
+    const peer = new FakePeerConnection();
+    const deliver = api.sendSignalSoac.bind(api);
+    let releaseOffer: () => void = () => undefined;
+    vi.spyOn(api, "sendSignalSoac").mockImplementation(async (input) => {
+      if (input.type === "offer") await new Promise<void>((resolve) => (releaseOffer = resolve));
+      return deliver(input);
+    });
+    const session = new BrowserRemoteSession({ api, createPeerConnection: () => peer });
+
+    const started = session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}" });
+    await vi.waitFor(() => expect(peer.localDescription).not.toBeNull());
+    peer.emitLocalCandidate("candidate:1 1 udp 1 203.0.113.5 10000 typ srflx");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.soacCalls).toEqual([]);
+
+    releaseOffer();
+    await started;
+    await vi.waitFor(() => expect(api.soacCalls.map((call) => call.type)).toEqual(["offer", "candidate"]));
+  });
+
+  it("resends a local candidate when the signal request fails", async () => {
+    const api = new FakeRemoteApi();
+    const peer = new FakePeerConnection();
+    const session = new BrowserRemoteSession({ api, createPeerConnection: () => peer });
+    await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}" });
+
+    vi.spyOn(api, "sendSignalSoac").mockRejectedValueOnce(new Error("Failed to fetch"));
+    peer.emitLocalCandidate("candidate:1 1 udp 1 203.0.113.5 10000 typ srflx");
+
+    await vi.waitFor(() => expect(api.soacCalls.map((call) => call.type)).toEqual(["offer", "candidate"]));
+  });
+
+  it("skips a malformed remote candidate and still applies the ones after it", async () => {
+    const peer = new FakePeerConnection();
+    peer.rejectCandidate = (candidate) => candidate.candidate?.includes("not-an-ip") === true;
+    const session = new BrowserRemoteSession({ api: new FakeRemoteApi(), createPeerConnection: () => peer });
+    await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}" });
+    const candidate = (value: string) => ({
+      client_id: "controlled-1",
+      data: { type: "candidate", candidate: { candidate: value, sdpMid: "0", sdpMLineIndex: 0 } },
+    });
+
+    await session.applySignalEvents([
+      soacEvent(1, candidate("candidate:1 1 udp 1 not-an-ip 1 typ host")),
+      soacEvent(2, candidate("candidate:2 1 udp 1 203.0.113.6 2 typ srflx")),
+      soacEvent(3, { client_id: "controlled-1", data: { type: "answer", sdp: "v=0 answer" } }),
+      soacEvent(4, candidate("candidate:3 1 udp 1 not-an-ip 3 typ host")),
+      soacEvent(5, candidate("candidate:4 1 udp 1 203.0.113.7 4 typ relay")),
+    ]);
+
+    expect(peer.candidates.map((item) => item.candidate)).toEqual([
+      "candidate:2 1 udp 1 203.0.113.6 2 typ srflx",
+      "candidate:4 1 udp 1 203.0.113.7 4 typ relay",
+    ]);
+  });
+
+  it("ignores answers left over from the previous attempt on the same signal connection", async () => {
+    const peer = new FakePeerConnection();
+    const session = new BrowserRemoteSession({ api: new FakeRemoteApi(), createPeerConnection: () => peer });
+    await session.start({ appControlId: "control-2", appDataBase64: "Cg==", streamerData: "{}" });
+    // 被控端的 answer 不一定带 app_control_id，重连时 ice_id 也可能不变，只能靠事件先后区分。
+    const answer = (sdp: string) => ({ client_id: "controlled-1", data: { type: "answer", sdp, ice_id: "ice-1" } });
+
+    await session.applySignalEvents([
+      controlEvent(1, "control-1"),
+      soacEvent(2, answer("v=0 stale answer")),
+      controlEvent(3, "control-2"),
+      soacEvent(4, answer("v=0 fresh answer")),
+    ]);
+
+    expect(peer.remoteDescriptions.map((description) => description.sdp)).toEqual(["v=0 fresh answer"]);
+  });
+
+  it("retries a network switch on the next poll when the restart offer could not be sent", async () => {
+    const api = new FakeRemoteApi();
+    const peer = new FakePeerConnection();
+    const session = new BrowserRemoteSession({ api, createPeerConnection: () => peer });
+    await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}" });
+    const notify: RemoteSignalGatewayEvent = {
+      id: 7,
+      direction: "inbound",
+      event: "switch_network_notify",
+      receivedAt: "2026-05-15T00:00:00.000Z",
+      payload: [{ transport_type: 4, ice_id: "ice-1" }],
+    };
+
+    vi.spyOn(api, "sendSignalSoac").mockRejectedValueOnce(new Error("Failed to fetch"));
+    await expect(session.applySignalEvents([notify])).rejects.toThrow("Failed to fetch");
+    await session.applySignalEvents([notify]);
+    await session.applySignalEvents([notify]);
+
+    expect(api.soacCalls.map((call) => call.type)).toEqual(["offer", "restart_ice"]);
+  });
+
+  it("does not report the transport as connected just because the answer arrived", async () => {
+    let now = 1_000;
+    const peer = new FakePeerConnection();
+    peer.connectionState = "connecting";
+    peer.iceConnectionState = "checking";
+    const session = new BrowserRemoteSession({ api: new FakeRemoteApi(), createPeerConnection: () => peer, now: () => now });
+    await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}" });
+    await session.applySignalEvents([soacEvent(1, { client_id: "controlled-1", data: { type: "answer", sdp: "v=0 answer" } })]);
+
+    expect(session.getState()).toMatchObject({ stage: "connected", transport: { status: "connecting", everConnected: false } });
+
+    now += 14_999;
+    await session.refreshConnectionStats();
+    expect(session.getState().transport?.status).toBe("connecting");
+
+    now += 1;
+    await session.refreshConnectionStats();
+    expect(session.getState().transport).toMatchObject({ status: "failed", failureReason: "no_remote_candidates" });
+
+    // 晚到的连通仍然算数，不能停在失败状态。
+    peer.setConnectionState("connected");
+    expect(session.getState().transport).toMatchObject({ status: "connected", everConnected: true });
+    expect(session.getState().transport?.failureReason).toBeUndefined();
+  });
+
+  it.each<{
+    reason: BrowserRemoteTransportFailureReason;
+    local: string[];
+    remote: string[];
+    iceServers?: Array<{ urls: string }>;
+    ice?: RTCIceConnectionState;
+  }>([
+    { reason: "no_remote_candidates", local: ["host", "srflx", "relay"], remote: [] },
+    { reason: "udp_blocked", local: ["host"], remote: ["srflx"] },
+    { reason: "no_turn_offered", local: ["host", "srflx"], remote: ["srflx"], iceServers: [{ urls: "stun:stun.example" }] },
+    { reason: "no_turn_offered", local: ["host"], remote: ["srflx"], iceServers: [] },
+    { reason: "turn_unreachable", local: ["host", "srflx"], remote: ["srflx", "relay"] },
+    { reason: "all_paths_failed", local: ["host", "srflx", "relay"], remote: ["srflx", "relay"] },
+    { reason: "dtls_failed", local: ["host", "relay"], remote: ["relay"], ice: "connected" },
+  ])("attributes a dead transport to $reason (local: $local, remote: $remote)", async ({ reason, local, remote, iceServers, ice }) => {
+    const peer = new FakePeerConnection();
+    peer.connectionState = "connecting";
+    const session = new BrowserRemoteSession({
+      api: new FakeRemoteApi(iceServers ? { iceServers } : {}),
+      createPeerConnection: () => peer,
+    });
+    await session.start({ appControlId: "control-1", appDataBase64: "Cg==", streamerData: "{}" });
+    for (const type of local) peer.emitLocalCandidate(`candidate:1 1 udp 1 203.0.113.5 10000 typ ${type}`);
+    // 对端候选既可能逐条送达，也可能直接写在 answer 里。
+    const [inline, ...trickled] = remote;
+    const sdp = ["v=0", ...(inline ? [`a=candidate:9 1 udp 1 203.0.113.9 9 typ ${inline}`] : [])].join("\r\n");
+    await session.applySignalEvents([
+      soacEvent(1, { client_id: "controlled-1", data: { type: "answer", sdp } }),
+      ...trickled.map((type, index) =>
+        soacEvent(index + 2, {
+          client_id: "controlled-1",
+          data: { type: "candidate", candidate: { candidate: `candidate:2 1 udp 1 203.0.113.9 9 typ ${type}`, sdpMid: "0" } },
+        }),
+      ),
+    ]);
+
+    peer.iceConnectionState = ice ?? "failed";
+    peer.setConnectionState("failed");
+
+    expect(session.getState().transport).toMatchObject({ status: "failed", failureReason: reason });
+  });
+
   it("releases all held mouse buttons and keys via releaseAllInputs", async () => {
     const api = new FakeRemoteApi();
     const peer = new FakePeerConnection();
@@ -1732,6 +1895,16 @@ function soacEvent(id: number, payload: unknown): RemoteSignalGatewayEvent {
     event: "soac",
     receivedAt: "2026-05-15T00:00:00.000Z",
     payload: [payload],
+  };
+}
+
+function controlEvent(id: number, appControlId: string): RemoteSignalGatewayEvent {
+  return {
+    id,
+    direction: "outbound",
+    event: "control",
+    receivedAt: "2026-05-15T00:00:00.000Z",
+    payload: { app_control_id: appControlId },
   };
 }
 
@@ -1844,6 +2017,12 @@ class FakePeerConnection {
   localDescription: RTCSessionDescriptionInit | null = null;
   remoteDescription: RTCSessionDescriptionInit | null = null;
   signalingState: RTCSignalingState = "stable";
+  // 默认 undefined：模拟不提供 connectionState 的旧浏览器，既有用例沿用旧判断方式。
+  connectionState: RTCPeerConnectionState | undefined;
+  iceConnectionState: RTCIceConnectionState | undefined;
+  onconnectionstatechange: ((event: Event) => void) | null = null;
+  oniceconnectionstatechange: ((event: Event) => void) | null = null;
+  rejectCandidate: (candidate: RTCIceCandidateInit) => boolean = () => false;
   onicecandidate: ((event: RTCPeerConnectionIceEvent) => void) | null = null;
   ontrack: ((event: RTCTrackEvent) => void) | null = null;
   readonly transceivers: Array<{ kind: string; direction?: RTCRtpTransceiverDirection }> = [];
@@ -1909,7 +2088,19 @@ class FakePeerConnection {
   }
 
   async addIceCandidate(candidate: RTCIceCandidateInit): Promise<void> {
+    if (this.rejectCandidate(candidate)) throw new Error("OperationError: Error processing ICE candidate");
     this.candidates.push(candidate);
+  }
+
+  setConnectionState(state: RTCPeerConnectionState): void {
+    this.connectionState = state;
+    this.onconnectionstatechange?.(new Event("connectionstatechange"));
+  }
+
+  emitLocalCandidate(candidate: string): void {
+    this.onicecandidate?.({
+      candidate: { toJSON: () => ({ candidate, sdpMid: "0", sdpMLineIndex: 0 }) },
+    } as RTCPeerConnectionIceEvent);
   }
 
   async getStats(): Promise<Map<string, Record<string, unknown>>> {

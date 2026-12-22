@@ -1,4 +1,4 @@
-import { Monitor } from "lucide-react";
+import { LoaderCircle, Monitor, Unplug } from "lucide-react";
 
 import type { RemoteControlPageProps } from "../app/remoteControlPageProps.js";
 import { RemoteVideoTile } from "./RemoteVideoTile.js";
@@ -8,6 +8,7 @@ export function RemoteControlStage({
   hasRemoteVideo,
   inputControlActive,
   inputControlLabel,
+  onCopyDiagnostics,
   onRemoteStageKeyDown,
   onRemoteStageKeyUp,
   onRemoteStageBlur,
@@ -26,6 +27,7 @@ export function RemoteControlStage({
   remoteVideoStreams,
   selectedDevice,
   stageStatusLabel,
+  transportNotice,
   videoFlowLabel,
 }: Pick<
   RemoteControlPageProps,
@@ -33,6 +35,7 @@ export function RemoteControlStage({
   | "hasRemoteVideo"
   | "inputControlActive"
   | "inputControlLabel"
+  | "onCopyDiagnostics"
   | "onRemoteStageKeyDown"
   | "onRemoteStageKeyUp"
   | "onRemoteStageBlur"
@@ -51,6 +54,7 @@ export function RemoteControlStage({
   | "remoteVideoStreams"
   | "selectedDevice"
   | "stageStatusLabel"
+  | "transportNotice"
   | "videoFlowLabel"
 >) {
   return (
@@ -89,7 +93,23 @@ export function RemoteControlStage({
               />
             ))}
           </div>
-          {!primaryRemoteVideoActive ? (
+          {transportNotice ? (
+            <div className="stage-center stage-center--overlay stage-center--transport" role="status">
+              {transportNotice.state === "connecting" ? (
+                <LoaderCircle className="spin" size={34} />
+              ) : (
+                <Unplug size={34} />
+              )}
+              <strong>{transportNotice.title}</strong>
+              <span>{transportNotice.hint}</span>
+              {transportNotice.retry ? <span>{transportNotice.retry}</span> : null}
+              {transportNotice.state === "failed" ? (
+                <button type="button" onClick={onCopyDiagnostics}>
+                  复制诊断信息
+                </button>
+              ) : null}
+            </div>
+          ) : !primaryRemoteVideoActive ? (
             <div className="stage-center stage-center--overlay">
               <Monitor size={34} />
               <strong>该画面暂无内容</strong>

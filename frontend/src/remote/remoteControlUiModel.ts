@@ -19,7 +19,13 @@ import type {
   RemoteVideoStream,
 } from "../app/remoteControlTypes.js";
 import { toAndroidKeyCodeFromDomEvent } from "./androidKeyCodes.js";
-import type { BrowserRemoteSessionState, BrowserRemoteVideoElementSample } from "./browserRemoteSession.js";
+import type {
+  BrowserRemoteCandidateCounts,
+  BrowserRemoteSessionState,
+  BrowserRemoteTransportFailureReason,
+  BrowserRemoteTransportStatus,
+  BrowserRemoteVideoElementSample,
+} from "./browserRemoteSession.js";
 
 export function createIdleBrowserRemoteState(): BrowserRemoteSessionState {
   return {
@@ -87,6 +93,7 @@ export function getNextAction(input: {
   selectedDeviceIsCurrentAuthDevice: boolean;
   signalGatewayErrored: boolean;
   signalGatewayMatchesRoom: boolean;
+  transportStatus?: BrowserRemoteTransportStatus;
 }): NextAction {
   if (!input.loggedIn) {
     return {
@@ -156,6 +163,13 @@ export function getNextAction(input: {
       label: "重新连接",
       detail: "",
       disabled: input.busy !== null,
+    };
+  }
+  if (input.transportStatus === "connecting") {
+    return {
+      label: "正在打通画面",
+      detail: "",
+      disabled: true,
     };
   }
   if (!input.inputControlActive && input.controlChannelState === "open") {
@@ -504,6 +518,22 @@ export function getRemoteConnectionQuality(input: {
       metrics,
     };
   }
+  if (input.state.transport?.status === "failed") {
+    return {
+      state: "bad",
+      title: "画面通道没打通",
+      detail: describeTransportFailure(input.state.transport.failureReason).title,
+      metrics,
+    };
+  }
+  if (input.state.transport?.status === "connecting") {
+    return {
+      state: "pending",
+      title: "正在打通画面通道",
+      detail: "",
+      metrics,
+    };
+  }
   if (input.controlChannelState === "closed") {
     return {
       state: "bad",
@@ -682,6 +712,104 @@ export function formatBrowserRemoteStage(stage: BrowserRemoteSessionState["stage
     default:
       return stage;
   }
+}
+
+/** 顶栏与画面角标共用的状态：answer 到了但通道没通时，不能显示“已连接”。 */
+export function formatRemoteLinkStatus(state: BrowserRemoteSessionState): string {
+  if (state.stage === "connected" && state.transport?.status === "connecting") return "正在打通画面";
+  if (state.stage === "connected" && state.transport?.status === "failed") return "画面未连通";
+  return formatBrowserRemoteStage(state.stage);
+}
+
+export function describeTransportFailure(reason: BrowserRemoteTransportFailureReason | undefined): { title: string; hint: string } {
+  switch (reason) {
+    case "dtls_failed":
+      return {
+        title: "网络已经打通，但加密握手没有完成",
+        hint: "请更新浏览器，或换用最新版 Chrome / Edge 再试。",
+      };
+    case "no_remote_candidates":
+      return {
+        title: "没有收到被控电脑的网络地址",
+        hint: "请断开后重新连接；如果反复出现，请重启被控电脑上的 UU 远程。",
+      };
+    case "udp_blocked":
+      return {
+        title: "本机浏览器拿不到公网地址，UDP 很可能被拦截",
+        hint: "请关闭代理软件的 TUN / 全局模式，停用会屏蔽 WebRTC 的浏览器插件，或换手机热点再试。",
+      };
+    case "no_turn_offered":
+      return {
+        title: "两边网络无法直连，而 UU 这次没有下发中转服务器",
+        hint: "信令经 Cloudflare 从境外发出，UU 可能因此按跨境连接处理、不给中转。可以先换手机热点再试。",
+      };
+    case "turn_unreachable":
+      return {
+        title: "两边网络无法直连，UU 的中转服务器也连不上",
+        hint: "请检查代理软件或公司防火墙是否拦截了 UU 的中转地址，或换个网络再试。",
+      };
+    case "all_paths_failed":
+      return {
+        title: "两边都拿到了网络地址，但没有一条路径能互通",
+        hint: "通常是其中一侧的防火墙拦截了 UDP。请换个网络再试，或检查被控电脑所在网络。",
+      };
+    default:
+      return {
+        title: "画面通道中断",
+        hint: "请重新连接。",
+      };
+  }
+}
+
+export interface RemoteDiagnosticsReportInput {
+  state: BrowserRemoteSessionState;
+  controlChannelState: RTCDataChannelState;
+  internationalConnect?: boolean;
+  retryCount: number;
+  routeLabel: string;
+  signalBlocker?: string | null;
+  terminalSignal?: string;
+  userAgent: string;
+  now?: Date;
+}
+
+/** 供用户复制给维护者的排查摘要。只含状态、数量与服务器域名，不含令牌、中转账号、设备 ID 和 IP。 */
+export function buildRemoteDiagnosticsReport(input: RemoteDiagnosticsReportInput): string {
+  const { state } = input;
+  const { controlResult, transport, videoFlow } = state;
+  const lines = [
+    `时间: ${(input.now ?? new Date()).toISOString()}`,
+    `阶段: stage=${state.stage} transport=${transport?.status ?? "-"} pc=${transport?.connectionState ?? "-"} ice=${transport?.iceConnectionState ?? "-"}`,
+    `原因: ${transport?.failureReason ?? "-"} 自动重试=${input.retryCount}`,
+    `本机候选: ${formatCandidateKinds(transport?.localCandidates)}`,
+    `对端候选: ${formatCandidateKinds(transport?.remoteCandidates)}`,
+    `ICE 服务器: ${summarizeIceServerUrls(controlResult) || "未下发"}`,
+    `路径: 设置=${input.routeLabel} 实际=${state.connectionPath} force_relay=${controlResult?.forceRelay ?? "-"} relay_type=${controlResult?.relayInsType ?? "-"}`,
+    `跨境: international_connect=${input.internationalConnect ?? "-"} UU识别主控=${formatPeerRegion(controlResult?.subscriber)} UU识别被控=${formatPeerRegion(controlResult?.publisher)}`,
+    `画面: 轨道=${state.remoteTrackCount} 状态=${videoFlow?.status ?? "-"} 解码帧=${state.inboundVideo?.framesDecoded ?? "-"} 控制通道=${input.controlChannelState}`,
+    `信令: blocker=${input.signalBlocker ?? "-"} 终止=${input.terminalSignal ?? "-"}`,
+    `浏览器: ${input.userAgent}`,
+  ];
+  return lines.join("\n");
+}
+
+function formatCandidateKinds(counts: BrowserRemoteCandidateCounts | undefined): string {
+  return counts ? `内网=${counts.host} 公网=${counts.srflx} 中转=${counts.relay}` : "-";
+}
+
+function summarizeIceServerUrls(result: StreamerSignalControlResult | undefined): string {
+  const urls = result?.iceServers.flatMap((iceServer) => iceServer.urls) ?? [];
+  return [...new Set(urls.map(maskIceServerUrl))].join(", ");
+}
+
+// 中转节点可能直接写成 IP；域名对排查有用，IP 只保留网段。
+function maskIceServerUrl(url: string): string {
+  return url.replace(/(\d{1,3}\.\d{1,3})\.\d{1,3}\.\d{1,3}/g, "$1.x.x").replace(/\[[0-9a-f:.]+\]/gi, "[ipv6]");
+}
+
+function formatPeerRegion(peer: StreamerSignalControlResult["publisher"]): string {
+  const parts = [peer?.country, peer?.province, peer?.isp].filter((item): item is string => Boolean(item));
+  return parts.length > 0 ? parts.join("/") : "-";
 }
 
 export function formatConnectionPath(path: BrowserRemoteSessionState["connectionPath"]): string {

@@ -127,6 +127,30 @@
   max-width: min(360px, 84%);
 }
 
+.stage-center--transport strong {
+  max-width: min(460px, 84%);
+  white-space: normal;
+}
+
+.stage-center--transport span {
+  max-width: min(460px, 84%);
+}
+
+.stage-center--transport button {
+  margin-top: 6px;
+  border: 1px solid rgba(245, 245, 245, 0.28);
+  border-radius: var(--radius);
+  background: transparent;
+  color: rgba(245, 245, 245, 0.9);
+  padding: 7px 14px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.stage-center--transport button:hover {
+  background: rgba(245, 245, 245, 0.1);
+}
+
 .response-box {
   min-height: 160px;
   max-height: 320px;

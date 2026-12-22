@@ -130,6 +130,8 @@ export interface StreamerRoomConfig {
   reportUrl?: string;
   reportServerAddress?: string;
   appData?: string;
+  /** UU 是否允许本次跨境连接；为 false 时从境外发出的 control 可能被 international_connect_denied 拒绝。 */
+  internationalConnect?: boolean;
 }
 
 export interface StreamerRoomConfigSummary {
@@ -141,6 +143,7 @@ export interface StreamerRoomConfigSummary {
   reportUrl?: string;
   reportServerAddress?: string;
   appDataPresent: boolean;
+  internationalConnect?: boolean;
 }
 
 export interface RoomJoinUpstreamSummary {

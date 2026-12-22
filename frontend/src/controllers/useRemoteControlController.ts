@@ -25,6 +25,7 @@ import type {
   BusyAction,
   ConnectionRouteMode,
   RemoteStageViewMode,
+  RemoteTransportNotice,
   RemoteVideoSamplesById,
   RemoteVideoSourceInfo,
   RemoteVideoStream,
@@ -63,16 +64,18 @@ import { pickControllableDesktop } from "../devices/deviceSummary.js";
 import { BrowserRemoteSession, type BrowserRemoteSessionState, type BrowserRemoteVideoElementSample } from "../remote/browserRemoteSession.js";
 import { remoteShortcutGroupTitleForPlatform, sendRemoteShortcut, type RemoteShortcut } from "../remote/remoteShortcuts.js";
 import {
+  buildRemoteDiagnosticsReport,
   createAppControlId,
   createIdleBrowserRemoteState,
   createSingleTrackMediaStream,
+  describeTransportFailure,
   formatAutoSwitchThresholds,
-  formatBrowserRemoteStage,
   formatConnectionPath,
   formatDataChannelState,
   getRemoteConnectionQuality,
   formatInboundVideoStats,
   formatRemoteAssistanceMode,
+  formatRemoteLinkStatus,
   formatRoomJoinContext,
   formatRoomReleaseDetail,
   formatRoomReleaseState,
@@ -95,6 +98,10 @@ import { useAutoLoadDevices } from "./useAutoLoadDevices.js";
 
 const REMOTE_ASSISTANCE_DEFAULT_TARGET_PLATFORM = 1;
 
+// 画面通道从没打通过时最多自动重试几次：第 1 次补上中转的 TCP 入口，第 2 次改为只走中转。
+// 再多也只是重复同样的失败，还会不停向 UU 申请连接，所以到此为止并把原因告诉用户。
+const MAX_TRANSPORT_RETRIES = 2;
+
 // 需要“按住保持”的修饰键(用于组合键);其余键采用瞬时一击。event.key 取值见 KeyboardEvent.key 规范。
 const HOLD_MODIFIER_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "AltGraph"]);
 
@@ -112,7 +119,14 @@ function toFriendlyError(message: string): string {
   if (/Unexpected token|not valid JSON|Unexpected end of JSON|JSON at position/i.test(text)) return "登录态 JSON 格式不正确，请检查是否完整复制。";
   if (/Join a room before starting remote control|请先加入房间/i.test(text)) return "请先加入设备房间再开始远控。";
   if (/ack timed out|timed out|timeout/i.test(text)) return "连接超时，请稍后重试。";
-  if (/signal control ack failed/i.test(text)) return "对端拒绝了本次连接，请稍后重试或更换网络。";
+  if (/international_connect_denied/i.test(text)) {
+    return "UU 拒绝了跨境连接（international_connect_denied）：信令由 Cloudflare 从境外发出，被 UU 判定为跨境远控。这不是版本或画面问题，需要让信令改从国内网络发出。";
+  }
+  if (/signal control ack failed/i.test(text)) {
+    // 带上服务端原话：设备忙、版本过低还是账号限制，全靠 code / msg 区分。
+    const reason = text.replace(/^.*signal control ack failed:?\s*/i, "").trim();
+    return `对端拒绝了本次连接${reason ? `（${reason}）` : ""}，请稍后重试或更换网络。`;
+  }
   if (/did not include a ControlResult/i.test(text)) return "未收到对端的连接许可，请重试。";
   if (/socket is not connected|is not connected|not open/i.test(text)) return "连接服务未就绪，请重新连接。";
   if (/Failed to fetch|NetworkError|ERR_NETWORK|network error/i.test(text)) return "网络异常，请检查网络后重试。";
@@ -283,13 +297,15 @@ export function useRemoteControlController() {
     void sync();
     // 建链阶段（answer/ICE 尚未就绪）加快轮询，更快应用信令、缩短连接耗时；
     // 连上后回到 1.5s 稳态，避免稳定期不必要的请求与重渲染。
-    const intervalMs = browserRemoteState.stage === "connected" ? 1500 : 600;
+    // 注意 answer 到了不等于连上：对端的 candidate 正是在这之后陆续到达，通道打通前不能降速。
+    const settled = browserRemoteState.stage === "connected" && browserRemoteState.transport?.status !== "connecting";
+    const intervalMs = settled ? 1500 : 600;
     const timer = window.setInterval(sync, intervalMs);
     return () => {
       stopped = true;
       window.clearInterval(timer);
     };
-  }, [signalGatewayStatus?.status, browserRemoteState.stage]);
+  }, [signalGatewayStatus?.status, browserRemoteState.stage, browserRemoteState.transport?.status]);
 
   async function run(action: BusyAction, task: () => Promise<void>) {
     setBusy(action);
@@ -504,6 +520,7 @@ export function useRemoteControlController() {
         targetPlatform: joined.assistance.targetPlatform ?? assistanceTargetPlatform,
       };
       setSelectedDeviceId(joined.assistance.connectId);
+      setAutoReconnectAttemptCount(0);
       setRoomResponse(joined);
       setRoomJoinContext(context);
       setForceJoin(false);
@@ -533,6 +550,7 @@ export function useRemoteControlController() {
         occupiedAtJoin: (device?.participantsInfo?.length ?? 0) > 0,
       };
       const joined = await joinRoomByDevice(deviceId, joinWithForce);
+      setAutoReconnectAttemptCount(0);
       setRoomResponse(joined);
       setRoomJoinContext(context);
       setForceJoin(joinWithForce);
@@ -571,6 +589,7 @@ export function useRemoteControlController() {
   async function handleStopSignalGateway() {
     await run("signal-stop", async () => {
       resetBrowserRemoteSession();
+      setAutoReconnectAttemptCount(0);
       const stopped = await stopRemoteSignalGateway();
       let nextStatus = stopped;
       const clearContext = roomJoinContext;
@@ -634,7 +653,9 @@ export function useRemoteControlController() {
     setBrowserRemoteState(closedState ?? createIdleBrowserRemoteState());
   }
 
-  async function startBrowserRemoteSession(options: { skipReadinessCheck?: boolean; forceRelay?: boolean } = {}) {
+  async function startBrowserRemoteSession(
+    options: { skipReadinessCheck?: boolean; forceRelay?: boolean; turnTcpFallback?: boolean } = {},
+  ) {
     if (!authStatus?.deviceId) throw new Error("登录已失效");
     if (!selectedDeviceId) throw new Error("请选择设备");
     if (!options.skipReadinessCheck && !roomReadyForBrowserRtc) throw new Error(browserRtcBlockedReason);
@@ -653,6 +674,7 @@ export function useRemoteControlController() {
     const controlConnectType = roomJoinContext?.kind === "remote_assistance"
       ? STREAMER_CONTROL_CONNECT_TYPES.ControlConnectType_Assistance
       : STREAMER_CONTROL_CONNECT_TYPES.ControlConnectType_Normal;
+    const forceRelay = options.forceRelay ?? (connectionRouteMode === "relay" ? true : undefined);
     const state = await session.start({
       appControlId,
       appDataBase64: buildDefaultStreamerConnectOptionsBase64({
@@ -660,7 +682,8 @@ export function useRemoteControlController() {
         controlConnectType,
       }),
       streamerData: buildStreamerControlStreamerDataJson({ controlId: appControlId }),
-      forceRelay: options.forceRelay ?? (connectionRouteMode === "relay" ? true : undefined),
+      forceRelay,
+      turnTcpFallback: options.turnTcpFallback ?? forceRelay,
       gzipSdp: sdpTransportMode === "gzip",
       targetPlatform: resolveTargetPlatform(),
     });
@@ -676,9 +699,14 @@ export function useRemoteControlController() {
 
   async function handleReconnectRemote() {
     await run("reconnect", async () => {
-      resetBrowserRemoteSession();
       // 自动切换方案：默认“自动路径”多次重连仍失败时，升级为强制 UU 中转以提升成功率。
-      const escalateRelay = connectionRouteMode === "auto" && autoReconnectAttemptCount >= 2;
+      // 通道从没打通过的，自动路径已经试过一轮，早一次升级；UU 没下发中转时强制中转必败，不升级。
+      const escalateRelay =
+        connectionRouteMode === "auto" &&
+        autoReconnectAttemptCount >= (transportNeverConnected ? 1 : 2) &&
+        browserRemoteState.transport?.turnOffered !== false;
+      const turnTcpFallback = transportNeverConnected || escalateRelay ? true : undefined;
+      resetBrowserRemoteSession();
       if (!signalGatewayMatchesRoom) {
         const status = await startRemoteSignalGateway({
           gzipSdp: sdpTransportMode === "gzip",
@@ -692,14 +720,17 @@ export function useRemoteControlController() {
         }
       }
       if (typeof RTCPeerConnection !== "undefined") {
-        await startBrowserRemoteSession({ skipReadinessCheck: true, forceRelay: escalateRelay ? true : undefined });
+        await startBrowserRemoteSession({
+          skipReadinessCheck: true,
+          forceRelay: escalateRelay ? true : undefined,
+          turnTcpFallback,
+        });
       }
     });
   }
 
   async function applyLatestSignalEvents(session = browserRemoteSession.current) {
-    const events = await getRemoteSignalEvents();
-    const diagnostics = await getRemoteSignalDiagnostics();
+    const [events, diagnostics] = await Promise.all([getRemoteSignalEvents(), getRemoteSignalDiagnostics()]);
     setSignalEvents(events);
     setRemoteSignalDiagnostics(diagnostics);
     if (session) {
@@ -1061,19 +1092,26 @@ export function useRemoteControlController() {
     : controlChannelState === "open"
       ? "仅查看"
       : controlChannelLabel;
+  const remoteTransport = browserRemoteState.transport;
+  const transportFailed = remoteTransport?.status === "failed";
+  const transportNeverConnected = transportFailed && !remoteTransport.everConnected;
+  const transportRetriesExhausted = transportNeverConnected && autoReconnectAttemptCount >= MAX_TRANSPORT_RETRIES;
   const decodeStalledPersisted =
     browserRemoteState.videoFlow?.status === "decode_stalled" && decodeStalledStreak >= 2;
   const browserConnectionRecoverable =
     browserRemoteState.stage === "connected" &&
     (controlChannelState === "closed" ||
+      transportFailed ||
       browserRemoteState.videoFlow?.status === "transport_stalled" ||
       decodeStalledPersisted);
   const remoteRecoveryLabel = browserConnectionRecoverable
-    ? controlChannelState === "closed"
-      ? "控制连接已断开"
-      : decodeStalledPersisted
-        ? "画面卡顿（解码异常）"
-        : "画面中断（网络）"
+    ? transportNeverConnected
+      ? "画面通道没打通"
+      : controlChannelState === "closed"
+        ? "控制连接已断开"
+        : decodeStalledPersisted
+          ? "画面卡顿（解码异常）"
+          : "画面中断（网络）"
     : "";
   const autoReconnectLabel = browserConnectionRecoverable && autoReconnectEnabled
     ? autoReconnectStatus || "自动重连准备中"
@@ -1100,11 +1138,17 @@ export function useRemoteControlController() {
 
   useEffect(() => {
     if (!browserConnectionRecoverable) {
-      if (autoReconnectAttemptCount !== 0) setAutoReconnectAttemptCount(0);
+      // 重连一开始旧会话就被清掉，此刻并不代表恢复了；只有控制通道重新打开才算成功并清零。
+      // 否则计数永远回到 0，“多次失败后改走中转”就永远不会发生。
+      if (autoReconnectAttemptCount !== 0 && controlChannelState === "open") setAutoReconnectAttemptCount(0);
       if (autoReconnectStatus) setAutoReconnectStatus("");
       return;
     }
     if (!autoReconnectEnabled || busy !== null || !roomJoinedForSelectedDevice || !signalGatewayMatchesRoom) return;
+    if (transportRetriesExhausted) {
+      setAutoReconnectStatus(`已自动重试 ${autoReconnectAttemptCount} 次，仍未打通`);
+      return;
+    }
 
     const delayMs = Math.min(5000, 900 * 2 ** Math.min(autoReconnectAttemptCount, 3));
     setAutoReconnectStatus(`自动重连将在 ${Math.ceil(delayMs / 1000)} 秒后尝试`);
@@ -1121,8 +1165,10 @@ export function useRemoteControlController() {
     autoReconnectStatus,
     browserConnectionRecoverable,
     busy,
+    controlChannelState,
     roomJoinedForSelectedDevice,
     signalGatewayMatchesRoom,
+    transportRetriesExhausted,
   ]);
   const selectedCandidatePair = browserRemoteState.selectedCandidatePair;
   const candidatePairSummary = selectedCandidatePair
@@ -1157,7 +1203,7 @@ export function useRemoteControlController() {
         ? "ICE 等待 ack"
         : "-";
   const signalGatewayDisplay = formatSignalGatewayState(signalGatewayState);
-  const browserStageLabel = formatBrowserRemoteStage(browserRemoteState.stage);
+  const browserStageLabel = formatRemoteLinkStatus(browserRemoteState);
   const browserRtcDescription = browserRemoteState.controlResult ? "连接许可已确认" : "等待连接确认";
   const joinModeLabel = forceJoin ? "接管控制" : "普通加入";
   const roomJoinModeDebugLabel = formatRoomJoinContext(remoteBootstrap?.joinContext);
@@ -1191,7 +1237,38 @@ export function useRemoteControlController() {
     signalGatewayMatchesRoom,
     browserStage: browserRemoteState.stage,
     forceJoin,
+    transportStatus: remoteTransport?.status,
   });
+  const transportNotice: RemoteTransportNotice | null =
+    browserRemoteState.stage !== "connected" || !remoteTransport || remoteTransport.status === "connected"
+      ? null
+      : remoteTransport.status === "connecting"
+        ? { state: "connecting", title: "正在打通画面通道…", hint: "已收到被控电脑的响应，正在建立画面连接，一般几秒内完成。" }
+        : {
+            state: "failed",
+            ...describeTransportFailure(remoteTransport.failureReason),
+            retry: autoReconnectEnabled ? autoReconnectStatus : "",
+          };
+
+  async function handleCopyDiagnostics() {
+    const terminalSignal = signalReadiness.terminalSignal;
+    const report = buildRemoteDiagnosticsReport({
+      state: browserRemoteState,
+      controlChannelState,
+      internationalConnect: roomResponse?.roomConfigSummary?.internationalConnect,
+      retryCount: autoReconnectAttemptCount,
+      routeLabel: connectionRouteLabel,
+      signalBlocker: signalReadiness.blocker,
+      terminalSignal: terminalSignal ? `${terminalSignal.event}/${terminalSignal.reason}` : undefined,
+      userAgent: navigator.userAgent,
+    });
+    try {
+      await navigator.clipboard.writeText(report);
+      showToast("已复制诊断信息");
+    } catch {
+      showToast("复制失败，请打开页面下方「调试信息」查看");
+    }
+  }
 
   useEffect(() => {
     if (controlChannelState !== "open" && inputControlEnabled) {
@@ -1306,16 +1383,18 @@ export function useRemoteControlController() {
   // 画面区中央的状态文案：与顶栏状态对齐，避免出现“未连接/已就绪/等待连接”多套说法互相矛盾。
   const stageStatusLabel =
     browserRemoteState.stage === "connected"
-      ? "已连接"
+      ? transportNotice?.title ?? "已连接"
       : browserRemoteState.remoteTrackCount > 0
         ? "正在加载画面…"
-        : signalGatewayState === "connected" || busy === "signal-start" || busy === "browser-remote-start"
-          ? "连接中…"
-          : occupiedByOthers && !forceJoin
-            ? "设备被占用，点「接管并开始连接」"
-            : roomResponse || remoteBootstrap
-              ? "已就绪，点「开始连接」"
-              : "未连接";
+        : error && busy === null && browserRemoteState.stage === "idle"
+          ? "未连接，原因见上方提示"
+          : signalGatewayState === "connected" || busy === "signal-start" || busy === "browser-remote-start"
+            ? "连接中…"
+            : occupiedByOthers && !forceJoin
+              ? "设备被占用，点「接管并开始连接」"
+              : roomResponse || remoteBootstrap
+                ? "已就绪，点「开始连接」"
+                : "未连接";
 
   const loginPageProps = {
     authJson,
@@ -1444,12 +1523,14 @@ export function useRemoteControlController() {
     signalServerOptions,
     textChannelLabel,
     textChannelState,
+    transportNotice,
     unexpectedSignalEventSummary,
     videoElementLabel,
     videoFlowLabel,
     onAutoReconnectEnabledChange: setAutoReconnectEnabled,
     onAutoConnectChange: setAutoConnect,
     onConnectionRouteModeChange: setConnectionRouteMode,
+    onCopyDiagnostics: () => void handleCopyDiagnostics(),
     onForceJoinChange: setForceJoin,
     onNextAction: () => void handleNextAction(),
     onReconnectRemote: () => void handleReconnectRemote(),

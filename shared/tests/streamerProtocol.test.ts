@@ -85,6 +85,7 @@ import {
   STREAMER_VIDEO_CODECS,
   buildStreamerSoacPayload,
   buildStreamerRtcConfiguration,
+  hasStreamerTurnServer,
   buildStreamerBrowserDeviceCapability,
   classifyStreamerConnectionPath,
   isStreamerDataChannelLabel,
@@ -354,6 +355,36 @@ describe("streamer protocol constants", () => {
       ],
       iceTransportPolicy: "relay",
     });
+  });
+
+  it("adds a TCP entry next to every UDP TURN server only when the fallback is requested", () => {
+    const result = {
+      iceServers: [
+        { urls: "turn:relay.example:3478?transport=udp", username: "turn-user", credential: "turn-pass" },
+        { urls: ["stun:both.example:3478", "turn:both.example:3478", "turn:both.example:3478?transport=tcp"] },
+        { urls: "turns:tls.example:443" },
+        { urls: "stun:stun.example:3478" },
+      ],
+    };
+
+    expect(buildStreamerRtcConfiguration(result).iceServers).toEqual(result.iceServers);
+    expect(buildStreamerRtcConfiguration(result, { turnTcpFallback: true }).iceServers).toEqual([
+      {
+        urls: ["turn:relay.example:3478?transport=udp", "turn:relay.example:3478?transport=tcp"],
+        username: "turn-user",
+        credential: "turn-pass",
+      },
+      { urls: ["stun:both.example:3478", "turn:both.example:3478", "turn:both.example:3478?transport=tcp"] },
+      { urls: "turns:tls.example:443" },
+      { urls: "stun:stun.example:3478" },
+    ]);
+  });
+
+  it("tells whether the service offered any TURN relay", () => {
+    expect(hasStreamerTurnServer([{ urls: ["stun:a.example", "turn:a.example"] }])).toBe(true);
+    expect(hasStreamerTurnServer([{ urls: "turns:a.example" }])).toBe(true);
+    expect(hasStreamerTurnServer([{ urls: "stun:a.example" }])).toBe(false);
+    expect(hasStreamerTurnServer([])).toBe(false);
   });
 
   it("builds app-compatible signal headers with room token and gzip SDP support", () => {
@@ -873,10 +904,10 @@ describe("streamer protocol constants", () => {
       0x4a, 0x0c, 0x77, 0x65, 0x62, 0x2d, 0x64, 0x65, 0x76, 0x69, 0x63, 0x65, 0x2d, 0x31,
       0x50, 0x01,
       0x5a, 0x0e, 0x08, 0x02, 0x10, 0x01, 0x18, 0x02, 0x20, 0x02, 0x30, 0x02, 0x38, 0x02, 0x40, 0x03,
-      0x62, 0x06, 0x34, 0x2e, 0x32, 0x33, 0x2e, 0x30,
+      0x62, 0x06, 0x34, 0x2e, 0x35, 0x32, 0x2e, 0x30,
     ]);
     expect(buildDefaultStreamerConnectOptionsBase64({ deviceId: "web-device-1" })).toBe(
-      "CAEQ////////////ARoQCAIQAxgBIAEqBgiADxC4CCIMCDwQARiAHiDwECgBMggIgA8QuAgYPEACSgx3ZWItZGV2aWNlLTFQAVoOCAIQARgCIAIwAjgCQANiBjQuMjMuMA==",
+      "CAEQ////////////ARoQCAIQAxgBIAEqBgiADxC4CCIMCDwQARiAHiDwECgBMggIgA8QuAgYPEACSgx3ZWItZGV2aWNlLTFQAVoOCAIQARgCIAIwAjgCQANiBjQuNTIuMA==",
     );
     expect(
       buildDefaultStreamerConnectOptionsBase64({
@@ -884,7 +915,7 @@ describe("streamer protocol constants", () => {
         controlConnectType: STREAMER_CONTROL_CONNECT_TYPES.ControlConnectType_Assistance,
       }),
     ).toBe(
-      "CAEQ////////////ARoQCAIQAxgBIAEqBgiADxC4CCIMCDwQARiAHiDwECgBMggIgA8QuAgYPEACSgx3ZWItZGV2aWNlLTFQAloOCAIQARgCIAIwAjgCQANiBjQuMjMuMA==",
+      "CAEQ////////////ARoQCAIQAxgBIAEqBgiADxC4CCIMCDwQARiAHiDwECgBMggIgA8QuAgYPEACSgx3ZWItZGV2aWNlLTFQAloOCAIQARgCIAIwAjgCQANiBjQuNTIuMA==",
     );
   });
 

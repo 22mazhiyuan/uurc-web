@@ -41,6 +41,7 @@ export function normalizeStreamerRoomConfig(body: unknown): StreamerRoomConfig |
     reportUrl: stringValue(readAny(candidate, ["reportUrl", "report_url"])),
     reportServerAddress: stringValue(readAny(candidate, ["reportServerAddress", "report_server_address"])),
     appData: normalizeAppData(readAny(candidate, ["appData", "app_data"])),
+    internationalConnect: booleanValue(readAny(candidate, ["internationalConnect", "international_connect"])),
   };
 }
 
@@ -55,6 +56,7 @@ export function summarizeStreamerRoomConfig(config: StreamerRoomConfig | null): 
     reportUrl: config.reportUrl,
     reportServerAddress: config.reportServerAddress,
     appDataPresent: Boolean(config.appData),
+    internationalConnect: config.internationalConnect,
   };
 }
 
@@ -138,6 +140,13 @@ function numberValue(value: unknown): number | undefined {
     const parsed = Number.parseInt(value, 10);
     if (Number.isFinite(parsed)) return parsed;
   }
+  return undefined;
+}
+
+function booleanValue(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (value === 1 || value === "1" || value === "true") return true;
+  if (value === 0 || value === "0" || value === "false") return false;
   return undefined;
 }
 

@@ -20,6 +20,7 @@ import type {
   NextAction,
   RemoteConnectionQuality,
   RemoteStageViewMode,
+  RemoteTransportNotice,
   RemoteVideoSourceInfo,
   RemoteVideoStream,
   SdpTransportMode,
@@ -104,11 +105,13 @@ export interface RemoteControlPageProps {
   signalServerOptions: string[];
   textChannelLabel: string;
   textChannelState: RTCDataChannelState;
+  transportNotice: RemoteTransportNotice | null;
   unexpectedSignalEventSummary: string;
   videoElementLabel: string;
   videoFlowLabel: string;
   onAutoConnectChange: (enabled: boolean) => void;
   onConnectionRouteModeChange: (mode: ConnectionRouteMode) => void;
+  onCopyDiagnostics: () => void;
   onAutoReconnectEnabledChange: (enabled: boolean) => void;
   onForceJoinChange: (forceJoin: boolean) => void;
   onNextAction: () => void;

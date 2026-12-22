@@ -19,6 +19,7 @@ import {
   encodeStreamerTextMessage,
   formatStreamerSignalControlFailure,
   getStreamerSignalControlFailure,
+  hasStreamerTurnServer,
   STREAMER_ROM_MESSAGE_TYPES,
   STREAMER_SIMPLE_ACTION_TYPES,
   type DecodedStreamerControlMessage,
@@ -45,6 +46,10 @@ export interface BrowserRemotePeerConnection {
   localDescription: RTCSessionDescriptionInit | null;
   remoteDescription: RTCSessionDescriptionInit | null;
   signalingState?: RTCSignalingState;
+  connectionState?: RTCPeerConnectionState;
+  iceConnectionState?: RTCIceConnectionState;
+  onconnectionstatechange?: ((event: Event) => void) | null;
+  oniceconnectionstatechange?: ((event: Event) => void) | null;
   onicecandidate: ((event: RTCPeerConnectionIceEvent) => void) | null;
   ontrack: ((event: RTCTrackEvent) => void) | null;
   createDataChannel(label: string): BrowserRemoteDataChannel;
@@ -89,6 +94,8 @@ export interface BrowserRemoteSessionStartInput extends RemoteSignalControlReque
   iceId?: string;
   iceNetworkType?: StreamerIceNetworkType;
   forceRelay?: boolean;
+  /** 让中转也能走 TCP，用于 UDP 不通时的重试。 */
+  turnTcpFallback?: boolean;
   gzipSdp?: boolean;
   targetPlatform?: number;
 }
@@ -217,6 +224,41 @@ export interface BrowserRemoteDebugEvent {
   details?: Record<string, unknown>;
 }
 
+export type BrowserRemoteTransportStatus = "connecting" | "connected" | "failed";
+
+export type BrowserRemoteTransportFailureReason =
+  | "dtls_failed"
+  | "no_remote_candidates"
+  | "udp_blocked"
+  | "no_turn_offered"
+  | "turn_unreachable"
+  | "all_paths_failed";
+
+export interface BrowserRemoteCandidateCounts {
+  host: number;
+  srflx: number;
+  relay: number;
+}
+
+/**
+ * 画面与输入共用的底层通道（ICE + DTLS）的真实状态。
+ *
+ * stage=connected 只表示收到了被控端的 answer：视频轨道会立刻出现，但一帧画面都还没有。
+ * 通道是否真的打通只能看这里，否则打不通时界面会一直停在“已连接、无信号”。
+ */
+export interface BrowserRemoteTransportState {
+  status: BrowserRemoteTransportStatus;
+  everConnected: boolean;
+  connectionState: RTCPeerConnectionState;
+  iceConnectionState?: RTCIceConnectionState;
+  localCandidates: BrowserRemoteCandidateCounts;
+  remoteCandidates: BrowserRemoteCandidateCounts;
+  /** UU 本次下发的 STUN/TURN 条目数，以及其中有没有 TURN 中转。 */
+  iceServerCount: number;
+  turnOffered: boolean;
+  failureReason?: BrowserRemoteTransportFailureReason;
+}
+
 export interface BrowserRemoteSessionState {
   appControlId: string;
   clientId?: string;
@@ -233,6 +275,8 @@ export interface BrowserRemoteSessionState {
   remoteInputDisplayId?: number;
   selectedCandidatePair?: BrowserRemoteSelectedCandidatePair;
   stage: "idle" | "controlled" | "offered" | "connected";
+  /** 浏览器不提供 connectionState 时为 undefined，此时沿用旧的判断方式。 */
+  transport?: BrowserRemoteTransportState;
   videoElement?: BrowserRemoteVideoElementSample;
   videoFlow?: BrowserRemoteVideoFlowDiagnostics;
 }
@@ -247,6 +291,10 @@ export class BrowserRemoteSession {
   private static readonly echoHeartbeatIntervalMs = 100;
   private static readonly echoHeartbeatDebugIntervalMs = 30000;
   private static readonly dataReceiveDebugIntervalMs = 30000;
+  /** 应用 answer 后等通道打通的上限。正常几秒内完成，经中转一般也不超过 10 秒。 */
+  private static readonly transportConnectTimeoutMs = 15000;
+  private static readonly candidateSendAttempts = 3;
+  private static readonly candidateRetryDelayMs = 300;
 
   private readonly createPeerConnection: (configuration: RTCConfiguration) => BrowserRemotePeerConnection;
   private readonly getVideoCodecPreferences: () => RTCRtpCodec[];
@@ -266,6 +314,14 @@ export class BrowserRemoteSession {
   private targetPlatform: number | undefined;
   private readonly processedSignalEventIds = new Set<number>();
   private queuedCandidates: RTCIceCandidateInit[] = [];
+  /** 正在送出的 offer；resolve 为 false 表示没送到，此时 candidate 也不必再发。 */
+  private pendingOffer: Promise<boolean> | null = null;
+  private answerAppliedAtMs: number | undefined;
+  private transportEverConnected = false;
+  private turnOffered = false;
+  private iceServerCount = 0;
+  private localCandidateCounts = emptyCandidateCounts();
+  private remoteCandidateCounts = emptyCandidateCounts();
   private remoteStream: MediaStream | null = null;
   private remoteDisplayId: number | undefined;
   private remoteInputDisplayId: number | undefined;
@@ -308,6 +364,7 @@ export class BrowserRemoteSession {
       debugEvents: [...this.debugEvents],
       inboundVideo: this.state.inboundVideo ? { ...this.state.inboundVideo } : undefined,
       selectedCandidatePair: this.state.selectedCandidatePair ? { ...this.state.selectedCandidatePair } : undefined,
+      transport: this.state.transport ? { ...this.state.transport } : undefined,
       videoElement: this.state.videoElement ? { ...this.state.videoElement } : undefined,
       videoFlow: this.state.videoFlow
         ? {
@@ -336,8 +393,13 @@ export class BrowserRemoteSession {
     }
     this.dataChannels.clear();
     this.lastDataReceiveDebugAtMs.clear();
-    this.peer?.close?.();
+    if (this.peer) {
+      this.peer.onconnectionstatechange = null;
+      this.peer.oniceconnectionstatechange = null;
+      this.peer.close?.();
+    }
     this.peer = null;
+    this.resetTransportTracking();
     this.appControlId = "";
     this.clientId = undefined;
     this.iceId = undefined;
@@ -368,6 +430,7 @@ export class BrowserRemoteSession {
       appControlId: input.appControlId,
       gzipSdp: input.gzipSdp ?? true,
       forceRelay: input.forceRelay ?? false,
+      turnTcpFallback: input.turnTcpFallback ?? false,
     });
     const control = await this.options.api.sendSignalControl({
       appControlId: input.appControlId,
@@ -390,13 +453,23 @@ export class BrowserRemoteSession {
     this.iceNetworkType = input.iceNetworkType ?? STREAMER_ICE_NETWORK_TYPES.appAuto;
     this.targetPlatform = input.targetPlatform;
     this.processedSignalEventIds.clear();
-    this.peer = this.createPeerConnection(buildStreamerRtcConfiguration(result, { forceRelay: input.forceRelay === true }));
+    this.resetTransportTracking();
+    this.turnOffered = hasStreamerTurnServer(result.iceServers);
+    this.iceServerCount = result.iceServers.length;
+    this.peer = this.createPeerConnection(
+      buildStreamerRtcConfiguration(result, {
+        forceRelay: input.forceRelay === true,
+        turnTcpFallback: input.turnTcpFallback === true,
+      }),
+    );
     this.createStreamerDataChannels(this.peer);
     this.createStreamerMediaTransceivers(this.peer);
     this.peer.onicecandidate = (event) => {
       void this.sendLocalCandidate(event.candidate?.toJSON?.() ?? null);
     };
     this.peer.ontrack = (event) => this.applyRemoteTrack(event);
+    this.peer.onconnectionstatechange = () => this.updateTransportState();
+    this.peer.oniceconnectionstatechange = () => this.updateTransportState();
 
     this.setState({
       appControlId: input.appControlId,
@@ -418,6 +491,7 @@ export class BrowserRemoteSession {
       clientId: this.clientId,
       iceId: this.iceId,
       iceServers: result.iceServers.length,
+      turnOffered: this.turnOffered,
       forceRelay: result.forceRelay,
       autoSwitchNetwork: result.autoSwitchNetwork,
       targetPlatform: this.targetPlatform,
@@ -516,6 +590,8 @@ export class BrowserRemoteSession {
   }
 
   async refreshConnectionStats(): Promise<BrowserRemoteSessionState> {
+    // 浏览器要等很久才会把 ICE 判为 failed，对端没给候选时甚至一直不判；借轮询补一个超时。
+    this.updateTransportState();
     if (!this.peer?.getStats) return this.getState();
 
     const report = await this.peer.getStats();
@@ -619,21 +695,28 @@ export class BrowserRemoteSession {
   }
 
   async applySignalEvents(events: RemoteSignalGatewayEvent[]): Promise<void> {
+    const sessionStartEventId = this.findSessionStartEventId(events);
     for (const event of events) {
       if (this.processedSignalEventIds.has(event.id)) continue;
       if (event.direction !== "inbound") continue;
+      // 重连会复用同一条信令连接，上一轮的 answer 还留在事件列表里，套到新 offer 上必然打不通。
+      const fromPreviousAttempt = sessionStartEventId !== undefined && event.id < sessionStartEventId;
       if (event.event === "soac") {
+        // 先登记再处理：轮询可能重叠，同一条 answer / candidate 不能被应用两次。
+        this.processedSignalEventIds.add(event.id);
+        if (fromPreviousAttempt) continue;
         this.recordDebugEvent("signal", "收到 SOAC", summarizeSignalEvent(event));
         const payloads = Array.isArray(event.payload) ? event.payload : [event.payload];
         for (const payload of payloads) {
           await this.applySoacPayload(payload);
         }
-        this.processedSignalEventIds.add(event.id);
         continue;
       }
       if (event.event === "switch_network_notify") {
+        if (fromPreviousAttempt) continue;
         this.recordDebugEvent("signal", "收到切网通知", summarizeSignalEvent(event));
         await this.applySwitchNetworkNotify(event.payload);
+        // 成功后才登记：restart_ice 没发出去时，下一轮轮询还能重试。
         this.processedSignalEventIds.add(event.id);
         continue;
       }
@@ -642,6 +725,76 @@ export class BrowserRemoteSession {
         this.processedSignalEventIds.add(event.id);
       }
     }
+  }
+
+  private findSessionStartEventId(events: readonly RemoteSignalGatewayEvent[]): number | undefined {
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event?.direction !== "outbound" || event.event !== "control") continue;
+      if (asRecord(event.payload)?.app_control_id === this.appControlId) return event.id;
+    }
+    return undefined;
+  }
+
+  private resetTransportTracking(): void {
+    this.pendingOffer = null;
+    this.answerAppliedAtMs = undefined;
+    this.transportEverConnected = false;
+    this.turnOffered = false;
+    this.iceServerCount = 0;
+    this.localCandidateCounts = emptyCandidateCounts();
+    this.remoteCandidateCounts = emptyCandidateCounts();
+  }
+
+  private updateTransportState(): void {
+    const previous = this.state.transport;
+    const next = this.readTransportState();
+    if (!next || (previous && isSameTransportState(previous, next))) return;
+    const statusChanged = previous?.status !== next.status;
+    this.setState({ ...this.state, transport: next });
+    if (statusChanged || previous?.iceConnectionState !== next.iceConnectionState) {
+      this.recordDebugEvent("session", `画面通道 ${next.status}`, {
+        connectionState: next.connectionState,
+        iceConnectionState: next.iceConnectionState,
+        failureReason: next.failureReason,
+        localCandidates: formatCandidateCounts(next.localCandidates),
+        remoteCandidates: formatCandidateCounts(next.remoteCandidates),
+        iceServerCount: next.iceServerCount,
+        turnOffered: next.turnOffered,
+      });
+    }
+    if (statusChanged && next.status === "failed") {
+      console.warn(
+        `[uurc] 画面通道未打通：${next.failureReason ?? next.connectionState}` +
+          ` local(${formatCandidateCounts(next.localCandidates)}) remote(${formatCandidateCounts(next.remoteCandidates)})`,
+      );
+    }
+  }
+
+  private readTransportState(): BrowserRemoteTransportState | undefined {
+    const connectionState = this.peer?.connectionState;
+    if (connectionState === undefined) return undefined;
+    const iceConnectionState = this.peer?.iceConnectionState;
+    if (connectionState === "connected") this.transportEverConnected = true;
+
+    const base = {
+      everConnected: this.transportEverConnected,
+      connectionState,
+      iceConnectionState,
+      localCandidates: { ...this.localCandidateCounts },
+      remoteCandidates: { ...this.remoteCandidateCounts },
+      iceServerCount: this.iceServerCount,
+      turnOffered: this.turnOffered,
+    };
+    const timedOut =
+      !this.transportEverConnected &&
+      this.answerAppliedAtMs !== undefined &&
+      this.now() - this.answerAppliedAtMs >= BrowserRemoteSession.transportConnectTimeoutMs;
+    if (connectionState === "failed" || connectionState === "closed" || timedOut) {
+      return { ...base, status: "failed", failureReason: this.transportEverConnected ? undefined : diagnoseTransportFailure(base) };
+    }
+    // disconnected 往往几秒内自愈；真断了由既有的断流检测处理，这里不抢着判失败。
+    return { ...base, status: this.transportEverConnected ? "connected" : "connecting" };
   }
 
   private createStreamerDataChannels(peer: BrowserRemotePeerConnection): void {
@@ -689,6 +842,12 @@ export class BrowserRemoteSession {
 
   private async sendLocalCandidate(candidate: RTCIceCandidateInit | null): Promise<void> {
     if (!candidate?.candidate) return;
+    const peer = this.peer;
+    countCandidate(this.localCandidateCounts, candidate.candidate);
+    // 每条信令都是独立的 HTTP 请求，而 offer 有十几 KB、candidate 只有几百字节，跨境链路上
+    // candidate 经常先到。被控端还没有 offer 时会直接丢掉它们，所以必须等 offer 送达再发。
+    if (this.pendingOffer && !(await this.pendingOffer)) return;
+    if (this.peer !== peer) return;
     this.recordDebugEvent("signal", "发送本地 candidate", {
       appControlId: this.appControlId,
       clientId: this.clientId,
@@ -697,7 +856,7 @@ export class BrowserRemoteSession {
       sdpMLineIndex: candidate.sdpMLineIndex ?? undefined,
       candidateType: extractCandidateType(candidate.candidate),
     });
-    await this.options.api.sendSignalSoac({
+    const request: RemoteSignalSoacRequest = {
       type: "candidate",
       clientId: this.clientId,
       iceId: this.iceId,
@@ -707,7 +866,23 @@ export class BrowserRemoteSession {
         sdpMid: candidate.sdpMid ?? undefined,
         sdpMLineIndex: candidate.sdpMLineIndex ?? undefined,
       },
-    });
+    };
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await this.options.api.sendSignalSoac(request);
+        return;
+      } catch (error) {
+        const giveUp = attempt >= BrowserRemoteSession.candidateSendAttempts;
+        this.recordDebugEvent("signal", giveUp ? "本地 candidate 发送失败" : "本地 candidate 发送失败，准备重发", {
+          attempt,
+          error: getErrorMessage(error),
+          candidateType: extractCandidateType(candidate.candidate),
+        });
+        if (giveUp) return;
+        await delay(BrowserRemoteSession.candidateRetryDelayMs * attempt);
+        if (this.peer !== peer) return;
+      }
+    }
   }
 
   private async applySoacPayload(payload: unknown): Promise<void> {
@@ -755,10 +930,13 @@ export class BrowserRemoteSession {
         iceId: readStringField(data, "ice_id", "iceId"),
         sdpLength: sdp.length,
       });
+      this.answerAppliedAtMs ??= this.now();
+      for (const line of sdp.match(/^a=candidate:.*$/gm) ?? []) countCandidate(this.remoteCandidateCounts, line);
       this.setState({
         ...this.state,
         stage: "connected",
       });
+      this.updateTransportState();
       await this.flushQueuedCandidates();
       return;
     }
@@ -767,13 +945,7 @@ export class BrowserRemoteSession {
       const candidate = normalizeCandidate(data.candidate);
       if (!candidate) return;
       if (this.peer.remoteDescription) {
-        await this.peer.addIceCandidate(candidate);
-        this.recordDebugEvent("signal", "应用远端 candidate", {
-          iceId: readStringField(data, "ice_id", "iceId"),
-          sdpMid: candidate.sdpMid,
-          sdpMLineIndex: candidate.sdpMLineIndex,
-          candidateType: candidate.candidate ? extractCandidateType(candidate.candidate) : undefined,
-        });
+        await this.addRemoteCandidate(candidate, "应用远端 candidate");
       } else {
         this.queuedCandidates.push(candidate);
         this.recordDebugEvent("signal", "缓存远端 candidate", {
@@ -800,16 +972,29 @@ export class BrowserRemoteSession {
   private async createAndSendLocalOffer(type: "offer" | "restart_ice" = "offer", options?: RTCOfferOptions): Promise<void> {
     if (!this.peer) return;
     const offer = await this.peer.createOffer(options);
-    await this.peer.setLocalDescription(offer);
-    await this.options.api.sendSignalSoac({
-      type,
-      clientId: this.clientId,
-      iceId: this.iceId,
-      appControlId: this.appControlId,
-      sdp: offer.sdp,
-      gzipSdp: this.gzipSdp,
-      iceNetworkType: this.iceNetworkType,
+    let settleOffer: (delivered: boolean) => void = () => undefined;
+    // setLocalDescription 一执行浏览器就开始产出 candidate，闸门必须赶在它前面放下。
+    const pendingOffer = new Promise<boolean>((resolve) => {
+      settleOffer = resolve;
     });
+    this.pendingOffer = pendingOffer;
+    let delivered = false;
+    try {
+      await this.peer.setLocalDescription(offer);
+      await this.options.api.sendSignalSoac({
+        type,
+        clientId: this.clientId,
+        iceId: this.iceId,
+        appControlId: this.appControlId,
+        sdp: offer.sdp,
+        gzipSdp: this.gzipSdp,
+        iceNetworkType: this.iceNetworkType,
+      });
+      delivered = true;
+    } finally {
+      settleOffer(delivered);
+      if (delivered && this.pendingOffer === pendingOffer) this.pendingOffer = null;
+    }
   }
 
   private async applySwitchNetworkNotify(payload: unknown): Promise<void> {
@@ -836,11 +1021,26 @@ export class BrowserRemoteSession {
     const candidates = this.queuedCandidates;
     this.queuedCandidates = [];
     for (const candidate of candidates) {
-      await this.peer.addIceCandidate(candidate);
-      this.recordDebugEvent("signal", "应用缓存 candidate", {
-        candidateType: candidate.candidate ? extractCandidateType(candidate.candidate) : undefined,
-      });
+      await this.addRemoteCandidate(candidate, "应用缓存 candidate");
     }
+  }
+
+  // 单条 candidate 不合法只跳过它自己：抛出去会让后面的候选全部丢失，还会中断本轮状态采样。
+  private async addRemoteCandidate(candidate: RTCIceCandidateInit, summary: string): Promise<void> {
+    if (!this.peer) return;
+    const details = {
+      sdpMid: candidate.sdpMid,
+      sdpMLineIndex: candidate.sdpMLineIndex,
+      candidateType: extractCandidateType(candidate.candidate),
+    };
+    try {
+      await this.peer.addIceCandidate(candidate);
+    } catch (error) {
+      this.recordDebugEvent("signal", "跳过无法应用的远端 candidate", { ...details, error: getErrorMessage(error) });
+      return;
+    }
+    countCandidate(this.remoteCandidateCounts, candidate.candidate);
+    this.recordDebugEvent("signal", summary, details);
   }
 
   private applyRemoteTrack(event: RTCTrackEvent): void {
@@ -1178,6 +1378,54 @@ export class BrowserRemoteSession {
     });
     this.recordDebugEvent("signal", "记录受控端显示器", { displayId });
   }
+}
+
+function emptyCandidateCounts(): BrowserRemoteCandidateCounts {
+  return { host: 0, srflx: 0, relay: 0 };
+}
+
+function countCandidate(counts: BrowserRemoteCandidateCounts, candidate: string | undefined): void {
+  const type = extractCandidateType(candidate);
+  if (type === "host" || type === "srflx" || type === "relay") counts[type] += 1;
+  else if (type === "prflx") counts.srflx += 1;
+}
+
+function formatCandidateCounts(counts: BrowserRemoteCandidateCounts): string {
+  return `host=${counts.host} srflx=${counts.srflx} relay=${counts.relay}`;
+}
+
+function isSameTransportState(left: BrowserRemoteTransportState, right: BrowserRemoteTransportState): boolean {
+  return (
+    left.status === right.status &&
+    left.everConnected === right.everConnected &&
+    left.connectionState === right.connectionState &&
+    left.iceConnectionState === right.iceConnectionState &&
+    left.failureReason === right.failureReason &&
+    left.iceServerCount === right.iceServerCount &&
+    left.turnOffered === right.turnOffered &&
+    formatCandidateCounts(left.localCandidates) === formatCandidateCounts(right.localCandidates) &&
+    formatCandidateCounts(left.remoteCandidates) === formatCandidateCounts(right.remoteCandidates)
+  );
+}
+
+// 通道从没打通过时，按“最先缺的那一环”归因：缺对端地址、缺本机公网地址、缺中转，还是都有却不通。
+function diagnoseTransportFailure(
+  transport: Pick<
+    BrowserRemoteTransportState,
+    "iceConnectionState" | "localCandidates" | "remoteCandidates" | "iceServerCount" | "turnOffered"
+  >,
+): BrowserRemoteTransportFailureReason {
+  const { iceConnectionState, localCandidates, remoteCandidates, iceServerCount, turnOffered } = transport;
+  if (iceConnectionState === "connected" || iceConnectionState === "completed") return "dtls_failed";
+  if (remoteCandidates.host + remoteCandidates.srflx + remoteCandidates.relay === 0) return "no_remote_candidates";
+  if (iceServerCount > 0 && localCandidates.srflx + localCandidates.relay === 0) return "udp_blocked";
+  if (!turnOffered) return "no_turn_offered";
+  if (localCandidates.relay === 0) return "turn_unreachable";
+  return "all_paths_failed";
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function diagnoseVideoFlow(input: {

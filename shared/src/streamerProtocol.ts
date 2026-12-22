@@ -509,15 +509,41 @@ export function formatStreamerSignalControlFailure(failure: StreamerSignalContro
   ].filter(Boolean).join(" ");
 }
 
+export interface BuildStreamerRtcConfigurationOptions {
+  forceRelay?: boolean;
+  /** 给每个 TURN/UDP 地址补一条同址的 TCP 入口，用于 UDP 被代理、VPN 或公司防火墙拦掉的网络。 */
+  turnTcpFallback?: boolean;
+}
+
 export function buildStreamerRtcConfiguration(
   result: StreamerSignalControlResult | null | undefined,
-  options: { forceRelay?: boolean } = {},
+  options: BuildStreamerRtcConfigurationOptions = {},
 ): StreamerRtcConfiguration {
   const forceRelay = options.forceRelay ?? result?.forceRelay ?? false;
+  const iceServers = result?.iceServers.map((iceServer) => ({ ...iceServer })) ?? [];
   return {
-    iceServers: result?.iceServers.map((iceServer) => ({ ...iceServer })) ?? [],
+    iceServers: options.turnTcpFallback ? iceServers.map(withTurnTcpFallback) : iceServers,
     iceTransportPolicy: forceRelay ? "relay" : "all",
   };
+}
+
+export function hasStreamerTurnServer(iceServers: readonly StreamerControlIceServer[]): boolean {
+  return iceServers.some((iceServer) => listIceServerUrls(iceServer).some((url) => /^turns?:/i.test(url.trim())));
+}
+
+function withTurnTcpFallback(iceServer: StreamerControlIceServer): StreamerControlIceServer {
+  const urls = listIceServerUrls(iceServer);
+  const expanded = new Set(urls);
+  for (const url of urls) {
+    // turns: 本身就走 TLS/TCP；已经写明 transport=tcp 的也不用再补。
+    const udpTurn = /^turn:([^?]+)(?:\?transport=udp)?$/i.exec(url.trim());
+    if (udpTurn) expanded.add(`turn:${udpTurn[1]}?transport=tcp`);
+  }
+  return expanded.size === urls.length ? iceServer : { ...iceServer, urls: [...expanded] };
+}
+
+function listIceServerUrls(iceServer: StreamerControlIceServer): string[] {
+  return Array.isArray(iceServer.urls) ? iceServer.urls : [iceServer.urls];
 }
 
 function normalizeStreamerSignalControlResult(record: Record<string, unknown>): StreamerSignalControlResult {

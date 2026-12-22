@@ -69,6 +69,14 @@ export type NextAction = {
   disabled: boolean;
 };
 
+/** 画面通道尚未打通时盖在黑屏上的说明，避免用户对着“已连接 / 无信号”干等。 */
+export type RemoteTransportNotice = {
+  state: "connecting" | "failed";
+  title: string;
+  hint: string;
+  retry?: string;
+};
+
 export type RemoteVideoSamplesById = Record<string, BrowserRemoteVideoElementSample>;
 
 export const SELF_DEVICE_BLOCKED_REASON = "不能控制当前设备。";

@@ -41,6 +41,8 @@ let currentParticipants: Array<Record<string, unknown>>;
 let currentAssistControlMode: string;
 let currentSignalServers: string[];
 let signalStartError: boolean;
+let currentIceServers: Array<{ urls: string; username?: string; credential?: string }>;
+let currentControlFailure: { code: number; msg: string } | null;
 let remoteTrackPlan: Array<{ id: string; kind: "audio" | "video" }>;
 
 describe("App console", () => {
@@ -53,6 +55,8 @@ describe("App console", () => {
     currentAssistControlMode = "by_password";
     currentSignalServers = ["wss://signal.example"];
     signalStartError = false;
+    currentIceServers = [{ urls: "stun:stun.example:3478" }];
+    currentControlFailure = null;
     remoteTrackPlan = [];
     currentParticipants = [
       {
@@ -929,6 +933,62 @@ describe("App console", () => {
     expect(uuCalls("/api/v1/room/join/by_device/desktop-1")).toHaveLength(1);
   });
 
+  it("explains a dead picture channel, retries over wider routes, then stops", async () => {
+    vi.stubGlobal("MediaStream", FakeMediaStream);
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+    vi.stubGlobal("RTCPeerConnection", DeadTransportPeerConnection);
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    DeadTransportPeerConnection.configurations = [];
+    currentParticipants = [];
+    currentIceServers = [{ urls: "turn:relay.example:3478?transport=udp", username: "turn-user", credential: "turn-pass" }];
+    remoteTrackPlan = Array.from({ length: 5 }, (_, index) => ({ id: `video-${index + 1}`, kind: "video" as const }));
+    const controlCalls = () => requestLog.filter((call) => call.path === "/api/remote/signal/control").length;
+    const user = userEvent.setup();
+    render(<App />);
+
+    await openOfficeMacControl(user);
+    await startCompatibleConnection(user);
+
+    // answer 已到、5 路轨道都在，但通道没通：不能再显示“已连接”。
+    await screen.findByText("没有收到被控电脑的网络地址", { selector: ".stage-center strong" });
+    expect(getTopbarStatus()).toBe("画面未连通");
+
+    await screen.findByText("已自动重试 2 次，仍未打通", { selector: ".stage-center span" }, { timeout: 8000 });
+    expect(controlCalls()).toBe(3);
+    const tcpUrl = "turn:relay.example:3478?transport=tcp";
+    const [first, second, third] = DeadTransportPeerConnection.configurations;
+    expect(first).toMatchObject({ iceTransportPolicy: "all" });
+    expect(JSON.stringify(first)).not.toContain(tcpUrl);
+    expect(second).toMatchObject({ iceTransportPolicy: "all" });
+    expect(JSON.stringify(second)).toContain(tcpUrl);
+    expect(third).toMatchObject({ iceTransportPolicy: "relay" });
+    expect(JSON.stringify(third)).toContain(tcpUrl);
+
+    // 到上限后不再骚扰 UU，但保留手动重连。
+    await new Promise((resolve) => setTimeout(resolve, 2500));
+    expect(controlCalls()).toBe(3);
+    await user.click(getPrimaryAction("重新连接"));
+    await waitFor(() => expect(controlCalls()).toBe(4));
+  }, 20000);
+
+  it.each([
+    { failure: { code: 900006, msg: "international_connect_denied" }, expected: /UU 拒绝了跨境连接（international_connect_denied）/ },
+    { failure: { code: 100002, msg: "rejected" }, expected: /对端拒绝了本次连接（ack=fail code=100002 .*msg=rejected）/ },
+  ])("shows why the service rejected the connection ($failure.msg)", async ({ failure, expected }) => {
+    vi.stubGlobal("RTCPeerConnection", TestPeerConnection);
+    currentParticipants = [];
+    currentControlFailure = failure;
+    const user = userEvent.setup();
+    render(<App />);
+
+    await openOfficeMacControl(user);
+    await startCompatibleConnection(user);
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(expected);
+    expect(getTopbarStatus()).toBe("信令已连接");
+    expect(screen.getByText("未连接，原因见上方提示")).toBeInTheDocument();
+  });
+
   it("surfaces clipboard sync, connection quality, and manual video source selection", async () => {
     vi.stubGlobal("MediaStream", FakeMediaStream);
     vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
@@ -1315,6 +1375,10 @@ function expectSignalState(expected: string): void {
   expect(signalStateLabel.closest(".status-row")).toHaveTextContent(expected);
 }
 
+function getTopbarStatus(): string | null | undefined {
+  return document.querySelector(".control-topbar .status-pill")?.textContent;
+}
+
 function getPrimaryAction(name: string): HTMLElement {
   return within(screen.getByLabelText("远控主流程")).getByRole("button", { name });
 }
@@ -1434,6 +1498,16 @@ async function handleFetch(input: string | URL | Request, init?: RequestInit): P
       height: 2160,
     });
     expect(streamerData.device_capability.ice_id).toBe("");
+    if (currentControlFailure) {
+      return jsonResponse({
+        event: "control",
+        ackStatus: "fail",
+        ack: [],
+        control: { ackStatus: "fail", result: { ...currentControlFailure, iceServers: [] } },
+        emittedAt: "2026-05-14T00:00:00.000Z",
+        ackReceivedAt: "2026-05-14T00:00:00.050Z",
+      });
+    }
     lastControlIceId = "control-ice-1";
     return jsonResponse({
       event: "control",
@@ -1450,11 +1524,7 @@ async function handleFetch(input: string | URL | Request, init?: RequestInit): P
           forceAutoSwitchLatency: 160,
           possibleAutoSwitchPacketLoss: 8,
           possibleAutoSwitchLatency: 90,
-          iceServers: [
-            {
-              urls: "stun:stun.example:3478",
-            },
-          ],
+          iceServers: currentIceServers,
         },
       },
       emittedAt: "2026-05-14T00:00:00.000Z",
@@ -1889,6 +1959,24 @@ class TestPeerConnection {
     if (!channel) throw new Error(`Missing data channel ${label}`);
     Object.defineProperty(channel, "readyState", { value: "closed", configurable: true });
     channel.onclose?.(new Event("close"));
+  }
+}
+
+// 信令全程正常、answer 也到了，但 ICE 从未打通：数据通道一直停在 connecting。
+class DeadTransportPeerConnection extends TestPeerConnection {
+  static configurations: Array<RTCConfiguration | undefined> = [];
+  readonly connectionState = "failed";
+  readonly iceConnectionState = "failed";
+
+  constructor(configuration?: RTCConfiguration) {
+    super(configuration);
+    DeadTransportPeerConnection.configurations.push(configuration);
+  }
+
+  override createDataChannel(label: string): RTCDataChannel {
+    const channel = super.createDataChannel(label);
+    Object.defineProperty(channel, "readyState", { value: "connecting", configurable: true });
+    return channel;
   }
 }
 

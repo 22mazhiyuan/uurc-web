@@ -82,7 +82,18 @@ describe("room config normalization", () => {
       reportUrl: "https://report.example/qos",
       reportServerAddress: "report.example:443",
       appData: undefined,
+      internationalConnect: false,
     });
+  });
+
+  it("keeps the service's cross-border permission flag", () => {
+    const room = { token: "room-token", signalServers: ["wss://signal.example"] };
+    const read = (extra: Record<string, unknown>) =>
+      summarizeStreamerRoomConfig(normalizeStreamerRoomConfig({ data: { ...room, ...extra } }))?.internationalConnect;
+
+    expect(read({ international_connect: false })).toBe(false);
+    expect(read({ international_connect: 1 })).toBe(true);
+    expect(read({})).toBeUndefined();
   });
 
   it("returns null when the response does not contain streamer fields", () => {

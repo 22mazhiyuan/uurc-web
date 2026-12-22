@@ -1,7 +1,58 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
 
-import { toRemoteMousePosition } from "../src/remote/remoteControlUiModel.js";
+import {
+  buildRemoteDiagnosticsReport,
+  createIdleBrowserRemoteState,
+  toRemoteMousePosition,
+} from "../src/remote/remoteControlUiModel.js";
+
+describe("buildRemoteDiagnosticsReport", () => {
+  it("explains the failure without leaking credentials or addresses", () => {
+    const report = buildRemoteDiagnosticsReport({
+      state: {
+        ...createIdleBrowserRemoteState(),
+        appControlId: "control-secret",
+        stage: "connected",
+        remoteTrackCount: 6,
+        controlResult: {
+          clientId: "client-secret",
+          iceServers: [
+            { urls: ["turn:relay.uu.example:3478?transport=udp", "turn:59.111.20.30:3478"], username: "turn-user", credential: "turn-pass" },
+            { urls: "stun:[2408:8000::1]:3478" },
+          ],
+          subscriber: { country: "新加坡", isp: "Cloudflare" },
+          publisher: { country: "中国", province: "天津", isp: "联通" },
+        },
+        transport: {
+          status: "failed",
+          everConnected: false,
+          connectionState: "failed",
+          iceConnectionState: "failed",
+          localCandidates: { host: 2, srflx: 0, relay: 0 },
+          remoteCandidates: { host: 0, srflx: 1, relay: 1 },
+          iceServerCount: 2,
+          turnOffered: true,
+          failureReason: "udp_blocked",
+        },
+      },
+      controlChannelState: "connecting",
+      internationalConnect: false,
+      retryCount: 2,
+      routeLabel: "自动路径",
+      userAgent: "TestBrowser/1.0",
+      now: new Date("2026-12-22T04:00:00.000Z"),
+    });
+
+    expect(report).toContain("原因: udp_blocked 自动重试=2");
+    expect(report).toContain("本机候选: 内网=2 公网=0 中转=0");
+    expect(report).toContain("ICE 服务器: turn:relay.uu.example:3478?transport=udp, turn:59.111.x.x:3478, stun:[ipv6]:3478");
+    expect(report).toContain("international_connect=false UU识别主控=新加坡/Cloudflare UU识别被控=中国/天津/联通");
+    for (const secret of ["turn-user", "turn-pass", "59.111.20.30", "2408:8000", "control-secret", "client-secret"]) {
+      expect(report).not.toContain(secret);
+    }
+  });
+});
 
 describe("toRemoteMousePosition", () => {
   it("maps against the active (primary) video, not the first hidden tile", () => {
