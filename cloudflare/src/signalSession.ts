@@ -24,7 +24,6 @@ import type {
   RemoteSignalControlRequest,
   RemoteSignalControlResult,
   RemoteSignalGatewayEvent,
-  RemoteSignalGatewayEventDirection,
   RemoteSignalGatewayStartRequest,
   RemoteSignalGatewayStatus,
   RemoteSignalSoacRequest,
@@ -74,64 +73,22 @@ interface SocketIoPacket {
 export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   private socket: WebSocket | null = null;
   private connectionId: string | undefined;
-  private status: RemoteSignalGatewayStatus | null = null;
+  // 状态和事件只放内存、不写存储。上游连接本身就在内存里，对象一旦重启连接也就断了，存下来没有用；
+  // 而页面每 1.5 秒轮询一次，每次都从数据库读上百行，几个小时就会耗尽免费额度，让所有远控都连不上。
+  private status: RemoteSignalGatewayStatus = createIdleSignalGatewayStatus();
+  private events: RemoteSignalGatewayEvent[] = [];
+  private nextEventId = 1;
   private rawHeaders: Record<string, string> = {};
   private nextAckId = 0;
   private pendingAcks = new Map<number, PendingAck>();
   private pendingBinaryPacket: PendingBinaryPacket | null = null;
   private manualClose = false;
-  private storageReady = false;
   private lastClientSeenAt = 0;
-
-  constructor(ctx: DurableObjectState, env: SignalSessionEnv) {
-    super(ctx, env);
-    this.ctx.blockConcurrencyWhile(async () => {
-      this.status = this.readStoredStatus() ?? createIdleSignalGatewayStatus();
-      if (!this.readStoredStatus()) {
-        this.writeStatus(this.status);
-      }
-    });
-  }
-
-  // 页面关掉后没有人会来断开上游连接，它会一直占着 UU 房间，下次进来就显示“被占用”。
-  // 每次打开页面都是新的会话对象，所以还要清空存储，否则信令记录（含 SDP）会一直留着。
-  async alarm(): Promise<void> {
-    const idleMs = Date.now() - this.lastClientSeenAt;
-    if (idleMs < CLIENT_IDLE_MS) {
-      await this.ctx.storage.setAlarm(Date.now() + CLIENT_IDLE_MS - idleMs);
-      return;
-    }
-    await this.closeSocket();
-    this.status = null;
-    this.storageReady = false;
-    await this.ctx.storage.deleteAlarm();
-    await this.ctx.storage.deleteAll();
-  }
-
-  private get sql(): SqlStorage {
-    if (!this.storageReady) {
-      this.storageReady = true;
-      this.ctx.storage.sql.exec(`
-        CREATE TABLE IF NOT EXISTS signal_state (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS signal_events (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          direction TEXT NOT NULL,
-          event TEXT NOT NULL,
-          received_at TEXT NOT NULL,
-          payload_json TEXT NOT NULL
-        );
-      `);
-      void this.ctx.storage.setAlarm(Date.now() + CLIENT_IDLE_MS);
-    }
-    return this.ctx.storage.sql;
-  }
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
 
   async getStatus(): Promise<RemoteSignalGatewayStatus> {
     this.lastClientSeenAt = Date.now();
-    const status = this.readStatus();
+    const status = this.status;
     if (status.status === "connected" && !this.socket) {
       return this.setStatus({
         ...status,
@@ -145,12 +102,12 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
 
   async getEvents(): Promise<RemoteSignalGatewayEvent[]> {
     this.lastClientSeenAt = Date.now();
-    return this.readEvents();
+    return this.events;
   }
 
   async getDiagnostics() {
     return analyzeRemoteSignalReadiness({
-      events: this.readEvents(),
+      events: this.events,
       signalStatus: await this.getStatus(),
     });
   }
@@ -168,7 +125,8 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
     }
 
     await this.closeSocket();
-    this.sql.exec("DELETE FROM signal_events");
+    this.events = [];
+    this.watchForAbandonedPage();
     this.pendingAcks.clear();
     this.pendingBinaryPacket = null;
     this.nextAckId = 0;
@@ -190,7 +148,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
     for (const signalServer of orderSignalGatewayServers(roomConfig.signalServers, input.signalServerIndex)) {
       try {
         await this.connectToSignalServer(signalServer, roomConfig, startedAt);
-        return this.readStatus();
+        return this.status;
       } catch (error) {
         lastError = error;
         await this.closeSocket();
@@ -207,8 +165,9 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   async stop(): Promise<RemoteSignalGatewayStatus> {
+    clearTimeout(this.idleTimer);
     await this.closeSocket();
-    this.sql.exec("DELETE FROM signal_events");
+    this.events = [];
     return this.setStatus({
       ...createIdleSignalGatewayStatus(),
       status: "closed",
@@ -242,7 +201,15 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
 
     const emittedAt = new Date().toISOString();
     const payload = await buildSignalGatewaySoacPayloadAsync(input, workerSignalGatewayBinary);
-    this.recordEvent({ direction: "outbound", event: STREAMER_SOAC_EVENT, payload: normalizeSignalGatewayPayload(payload, workerSignalGatewayBinary) });
+    // 页面自己发出的 SDP 和 candidate 不用再传回去：轮询会反复下发整个列表，跨境链路上很浪费。
+    this.recordEvent({
+      direction: "outbound",
+      event: STREAMER_SOAC_EVENT,
+      payload: {
+        client_id: input.clientId,
+        data: { type: input.type, ice_id: input.iceId, app_control_id: input.appControlId },
+      },
+    });
     this.emitWithOptionalAck(STREAMER_SOAC_EVENT, payload, (ack) => {
       this.recordEvent({ direction: "inbound", event: `${STREAMER_SOAC_EVENT}:ack`, payload: normalizeSignalGatewayPayload(ack, workerSignalGatewayBinary) });
     });
@@ -251,6 +218,16 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
       payload: normalizeSignalGatewayPayload(payload, workerSignalGatewayBinary),
       emittedAt,
     };
+  }
+
+  // 页面关掉后没有人会来断开上游连接，它会一直占着 UU 房间，下次进来就显示“被占用”。
+  private watchForAbandonedPage(delayMs = CLIENT_IDLE_MS): void {
+    clearTimeout(this.idleTimer);
+    this.idleTimer = setTimeout(() => {
+      const idleMs = Date.now() - this.lastClientSeenAt;
+      if (idleMs < CLIENT_IDLE_MS) this.watchForAbandonedPage(CLIENT_IDLE_MS - idleMs);
+      else void this.stop();
+    }, delayMs);
   }
 
   private async connectToSignalServer(signalServer: string, roomConfig: StreamerRoomConfig, startedAt: string): Promise<void> {
@@ -473,7 +450,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
     }
     this.socket = null;
     if (!this.manualClose) {
-      const status = this.readStatus();
+      const status = this.status;
       if (status.status === "connected" || status.status === "connecting") {
         this.setStatus({
           ...status,
@@ -487,7 +464,7 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
 
   private handleSocketError(): void {
     console.log(`[uurc-do] upstream socket error`);
-    const status = this.readStatus();
+    const status = this.status;
     if (status.status === "connected" || status.status === "connecting") {
       this.setStatus({
         ...status,
@@ -518,73 +495,18 @@ export class RemoteSignalSession extends DurableObject<SignalSessionEnv> {
   }
 
   private isConnected(): boolean {
-    return this.socket !== null && this.readStatus().status === "connected";
-  }
-
-  private readStatus(): RemoteSignalGatewayStatus {
-    return this.status ?? this.readStoredStatus() ?? createIdleSignalGatewayStatus();
-  }
-
-  private readStoredStatus(): RemoteSignalGatewayStatus | null {
-    const row = this.sql
-      .exec<{ value: string }>("SELECT value FROM signal_state WHERE key = ?", "status")
-      .toArray()[0];
-    if (!row?.value) return null;
-    try {
-      return JSON.parse(row.value) as RemoteSignalGatewayStatus;
-    } catch {
-      return null;
-    }
+    return this.socket !== null && this.status.status === "connected";
   }
 
   private setStatus(status: RemoteSignalGatewayStatus): RemoteSignalGatewayStatus {
     this.status = status;
-    this.writeStatus(status);
     return status;
   }
 
-  private writeStatus(status: RemoteSignalGatewayStatus): void {
-    this.sql.exec(
-      "INSERT OR REPLACE INTO signal_state (key, value) VALUES (?, ?)",
-      "status",
-      JSON.stringify(status),
-    );
-  }
-
-  private readEvents(): RemoteSignalGatewayEvent[] {
-    return this.sql
-      .exec<{
-        id: number;
-        direction: RemoteSignalGatewayEventDirection;
-        event: string;
-        received_at: string;
-        payload_json: string;
-      }>(
-        "SELECT id, direction, event, received_at, payload_json FROM signal_events ORDER BY id ASC LIMIT ?",
-        SIGNAL_GATEWAY_MAX_EVENTS,
-      )
-      .toArray()
-      .map((row) => ({
-        id: row.id,
-        direction: row.direction,
-        event: row.event,
-        receivedAt: row.received_at,
-        payload: parseJson(row.payload_json),
-      }));
-  }
-
   private recordEvent(input: Omit<RemoteSignalGatewayEvent, "id" | "receivedAt">): void {
-    this.sql.exec(
-      "INSERT INTO signal_events (direction, event, received_at, payload_json) VALUES (?, ?, ?, ?)",
-      input.direction,
-      input.event,
-      new Date().toISOString(),
-      JSON.stringify(input.payload ?? null),
-    );
-    this.sql.exec(
-      "DELETE FROM signal_events WHERE id NOT IN (SELECT id FROM signal_events ORDER BY id DESC LIMIT ?)",
-      SIGNAL_GATEWAY_MAX_EVENTS,
-    );
+    this.events.push({ ...input, id: this.nextEventId, receivedAt: new Date().toISOString() });
+    this.nextEventId += 1;
+    if (this.events.length > SIGNAL_GATEWAY_MAX_EVENTS) this.events.shift();
   }
 }
 
@@ -812,14 +734,6 @@ async function toBytes(value: unknown): Promise<Uint8Array> {
 
 function asRecord(value: unknown): JsonRecord | null {
   return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : null;
-}
-
-function parseJson(text: string): unknown {
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
 }
 
 function safeJson(value: unknown): string {
