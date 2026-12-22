@@ -134,10 +134,10 @@ describe("streamer protocol constants", () => {
       "streamer_version",
       "streamer_flag",
     ]);
-    expect(STREAMER_CLIENT_VERSION).toBe("V3.1.14");
+    expect(STREAMER_CLIENT_VERSION).toBe("V4.15.1");
     expect(STREAMER_DEFAULT_SIGNAL_HEADER_VALUES).toEqual({
       "X-NRD-CONTROLLING": "0",
-      streamer_version: "V3.1.14",
+      streamer_version: "V4.15.1",
     });
     expect(buildStreamerFlagHeader({ gzipSdp: true })).toBe('{"sdp_flags":{"gzip_sdp":true}}');
   });
@@ -360,7 +360,7 @@ describe("streamer protocol constants", () => {
     expect(buildStreamerSignalHeaders({ token: "room-token" })).toEqual({
       "X-NRD-AUTH": "room-token",
       "X-NRD-CONTROLLING": "0",
-      streamer_version: "V3.1.14",
+      streamer_version: "V4.15.1",
       streamer_flag: '{"sdp_flags":{"gzip_sdp":true}}',
     });
   });
@@ -716,7 +716,7 @@ describe("streamer protocol constants", () => {
       Client_WINDOWS: 3,
       Client_MAC: 4,
     });
-    expect(STREAMER_APP_CLIENT_VERSION).toBe("4.23.0");
+    expect(STREAMER_APP_CLIENT_VERSION).toBe("4.52.0");
     expect(STREAMER_DECODER_CAP_FIELDS).toEqual([
       { tag: 1, name: "fps", defaultValue: 0 },
       { tag: 2, name: "codec_type", defaultValue: "CodecType_UNKNOWN" },
