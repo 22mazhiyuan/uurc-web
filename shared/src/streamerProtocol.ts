@@ -521,9 +521,11 @@ export function buildStreamerRtcConfiguration(
 ): StreamerRtcConfiguration {
   const forceRelay = options.forceRelay ?? result?.forceRelay ?? false;
   const iceServers = result?.iceServers.map((iceServer) => ({ ...iceServer })) ?? [];
+  // 没有 TURN 时强制 relay 必然连不上（2026-12-23 实测：只有 STUN、turnCount=0
+  // 却 force_relay=1，画面黑屏重试到上限）。此时退回直连，至少还有机会通。
   return {
     iceServers: options.turnTcpFallback ? iceServers.map(withTurnTcpFallback) : iceServers,
-    iceTransportPolicy: forceRelay ? "relay" : "all",
+    iceTransportPolicy: forceRelay && hasStreamerTurnServer(iceServers) ? "relay" : "all",
   };
 }
 

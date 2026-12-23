@@ -380,6 +380,22 @@ describe("streamer protocol constants", () => {
     ]);
   });
 
+  it("falls back to direct connection when relay is forced but no TURN server is provided", () => {
+    const stunOnly = {
+      forceRelay: true,
+      iceServers: [{ urls: "stun:stun.example:3478" }],
+    };
+    expect(buildStreamerRtcConfiguration(stunOnly).iceTransportPolicy).toBe("all");
+    expect(buildStreamerRtcConfiguration(stunOnly, { forceRelay: true }).iceTransportPolicy).toBe("all");
+    expect(buildStreamerRtcConfiguration({ forceRelay: true, iceServers: [] }).iceTransportPolicy).toBe("all");
+    expect(
+      buildStreamerRtcConfiguration({
+        forceRelay: true,
+        iceServers: [{ urls: ["stun:stun.example:3478", "turns:relay.example:5349"] }],
+      }).iceTransportPolicy,
+    ).toBe("relay");
+  });
+
   it("tells whether the service offered any TURN relay", () => {
     expect(hasStreamerTurnServer([{ urls: ["stun:a.example", "turn:a.example"] }])).toBe(true);
     expect(hasStreamerTurnServer([{ urls: "turns:a.example" }])).toBe(true);
